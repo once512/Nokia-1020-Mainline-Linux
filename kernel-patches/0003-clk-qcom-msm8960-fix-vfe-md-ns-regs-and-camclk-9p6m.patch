@@ -1,0 +1,40 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 03/19] clk: qcom: mmcc-msm8960: Fix vfe_src MD/NS register offsets and add 9.6 MHz camclk
+
+Fix a longstanding mainline register-offset typo in mmcc-msm8960.c and
+add the 9.6 MHz camera MCLK rate required by the Nokia Lumia 1020 41.5 MP
+Galileo2 sensor:
+
+1. vfe_src had .ns_reg = 0x0108 with no .md_reg, whereas MSM8960 MMCC
+   maps VFE_MD at 0x0108 and VFE_NS at 0x010c. Setting VFE rates
+  previously
+   corrupted VFE_MD and left VFE_NS untouched.
+2. Add { 9600000, P_PLL8, 4, 1, 10 } to clk_tbl_cam[].
+
+Verified on real MSM8960 silicon (41.5 MP 7728x5368 RAW10 VFE33 capture).
+Upstream candidate: linux-clk / linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/clk/qcom/mmcc-msm8960.c b/drivers/clk/qcom/mmcc-msm8960.c
+index 3f41249c5..19377091b 100644
+--- a/drivers/clk/qcom/mmcc-msm8960.c
++++ b/drivers/clk/qcom/mmcc-msm8960.c
+@@ -158,6 +158,7 @@ static const struct clk_parent_data mmcc_pxo_dsi1_dsi2_byte[] = {
+ static const struct freq_tbl clk_tbl_cam[] = {
+ 	{   6000000, P_PLL8, 4, 1, 16 },
+ 	{   8000000, P_PLL8, 4, 1, 12 },
++	{   9600000, P_PLL8, 4, 1, 10 },
+ 	{  12000000, P_PLL8, 4, 1,  8 },
+ 	{  16000000, P_PLL8, 4, 1,  6 },
+ 	{  19200000, P_PLL8, 4, 1,  5 },
+@@ -1774,7 +1775,8 @@ static const struct freq_tbl clk_tbl_vfe[] = {
+ };
+ 
+ static struct clk_rcg vfe_src = {
+-	.ns_reg = 0x0108,
++	.ns_reg = 0x010c,
++	.md_reg = 0x0108,
+ 	.mn = {
+ 		.mnctr_en_bit = 5,
+ 		.mnctr_reset_bit = 7,

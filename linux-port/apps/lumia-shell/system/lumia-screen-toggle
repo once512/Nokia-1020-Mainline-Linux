@@ -1,0 +1,25 @@
+#!/bin/sh
+# Toggle Lumia 1020 AMOLED screen between pure OLED black sleep (0 burn-in, no DSI teardown)
+# and active wake. Avoids DRM DSI0 disable/re-enable stall on MDP4 Command Mode.
+export XDG_RUNTIME_DIR=/run/lumia-xdg
+export SWAYSOCK="$(ls /run/lumia-xdg/sway-ipc.*.sock 2>/dev/null | head -n1)"
+BL="$(ls -d /sys/class/backlight/*/brightness 2>/dev/null | head -n1)"
+FLAG=/run/lumia-screen-off
+SAVED=/run/lumia-saved-bri
+
+if [ -f "$FLAG" ]; then
+    rm -f "$FLAG"
+    [ -n "$SWAYSOCK" ] && swaymsg "input type:touch events enabled" >/dev/null 2>&1 || true
+    BRI=140
+    [ -f "$SAVED" ] && BRI="$(cat "$SAVED" 2>/dev/null)"
+    [ -z "$BRI" ] || [ "$BRI" -lt 25 ] && BRI=140
+    [ -n "$BL" ] && echo "$BRI" > "$BL" 2>/dev/null || true
+    killall -USR1 lumia-shell 2>/dev/null || true
+else
+    CUR="$(cat "$BL" 2>/dev/null)"
+    [ -n "$CUR" ] && [ "$CUR" -ge 20 ] && echo "$CUR" > "$SAVED"
+    killall wvkbd-mobintl 2>/dev/null || true
+    [ -n "$BL" ] && echo 0 > "$BL" 2>/dev/null || true
+    [ -n "$SWAYSOCK" ] && swaymsg "input type:touch events disabled" >/dev/null 2>&1 || true
+    touch "$FLAG"
+fi

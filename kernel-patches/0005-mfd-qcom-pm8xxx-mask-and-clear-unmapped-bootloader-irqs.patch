@@ -1,0 +1,74 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 05/19] mfd: qcom-pm8xxx: Mask and clear stale bootloader IRQs and unmapped IRQ lines
+
+UEFI/bootloaders on MSM8960 Lumia devices leave PM8921 hardware interrupts
+(e.g. charger/BMS status lines) unmasked. Because the parent PM8xxx IRQ is
+level-triggered, any pending unmapped sub-IRQ causes an infinite interrupt
+storm immediately upon probe (or whenever a subsystem triggers an unmapped
+line), starving CPU0 and locking up the system.
+
+1. Mask and clear all hardware PM8xxx IRQ blocks in pm8xxx_probe() prior
+   to requesting the parent IRQ.
+2. If generic_handle_domain_irq() returns < 0 in
+   pm8xxx_irq_block_handler(),
+   mask and clear that specific hardware sub-IRQ with a ratelimited
+  warning.
+3. Return IRQ_NONE if no master bits are set in the root status register.
+
+Upstream candidate: linux-arm-msm / MFD.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/mfd/qcom-pm8xxx.c b/drivers/mfd/qcom-pm8xxx.c
+index 8b6285f68..c9dd73b2e 100644
+--- a/drivers/mfd/qcom-pm8xxx.c
++++ b/drivers/mfd/qcom-pm8xxx.c
+@@ -140,7 +140,13 @@ static int pm8xxx_irq_block_handler(struct pm_irq_chip *chip, int block)
+ 	for (i = 0; i < 8; i++) {
+ 		if (bits & (1 << i)) {
+ 			pmirq = block * 8 + i;
+-			generic_handle_domain_irq(chip->irqdomain, pmirq);
++			if (generic_handle_domain_irq(chip->irqdomain, pmirq) < 0) {
++				u8 cfg = (i << PM_IRQF_BITS_SHIFT) |
++					 PM_IRQF_MASK_ALL | PM_IRQF_CLR;
++				pr_warn_ratelimited("masking unmapped pmirq %d (block %d bit %d)\n",
++						    pmirq, block, i);
++				pm8xxx_config_irq(chip, block, cfg);
++			}
+ 		}
+ 	}
+ 	return 0;
+@@ -184,6 +190,8 @@ static irqreturn_t pm8xxx_irq_handler(int irq, void *data)
+ 
+ 	/* on pm8xxx series masters start from bit 1 of the root */
+ 	masters = root >> 1;
++	if (!masters)
++		return IRQ_NONE;
+ 
+ 	/* Read allowed masters for blocks. */
+ 	for (i = 0; i < chip->num_masters; i++)
+@@ -566,6 +574,24 @@ static int pm8xxx_probe(struct platform_device *pdev)
+ 	if (!chip->irqdomain)
+ 		return -ENODEV;
+ 
++	/*
++	 * Bootloader (e.g. UEFI) may leave PM8xxx hardware IRQs unmasked
++	 * (such as charger/BMS events). Mask and clear all hardware IRQ lines
++	 * before registering the parent level-triggered IRQ so an unmapped
++	 * PMIC interrupt cannot cause an endless IRQ storm.
++	 */
++	if (data->irq_handler == pm8xxx_irq_handler) {
++		unsigned int block, bit;
++
++		for (block = 0; block < chip->num_blocks; block++) {
++			for (bit = 0; bit < 8; bit++) {
++				u8 cfg = (bit << PM_IRQF_BITS_SHIFT) |
++					 PM_IRQF_MASK_ALL | PM_IRQF_CLR;
++				pm8xxx_config_irq(chip, block, cfg);
++			}
++		}
++	}
++
+ 	rc = devm_request_irq(&pdev->dev, irq, data->irq_handler, 0, dev_name(&pdev->dev), chip);
+ 	if (rc)
+ 		return rc;

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Bottom center capacitive Home button: wake screen & return to Lumia Shell Home
+export XDG_RUNTIME_DIR=/run/lumia-xdg
+export SWAYSOCK="$(ls /run/lumia-xdg/sway-ipc.*.sock 2>/dev/null | head -n1)"
+export WAYLAND_DISPLAY="$(ls /run/lumia-xdg/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n1 | xargs -r basename)"
+export QT_QPA_PLATFORM=wayland
+
+[ -f /run/lumia-screen-off ] && /usr/local/bin/lumia-screen-toggle
+killall wvkbd-mobintl 2>/dev/null || true
+
+if ! pidof lumia-shell >/dev/null 2>&1; then
+    nohup /usr/local/bin/lumia-shell </dev/null >/run/lumia-shell.log 2>&1 &
+    exit 0
+fi
+
+if [ -n "$SWAYSOCK" ]; then
+    # Exit fullscreen on any 3rd-party app so lumia-shell is visible
+    swaymsg 'fullscreen disable' >/dev/null 2>&1 || true
+    swaymsg '[app_id="lumia-shell"] focus' >/dev/null 2>&1 || true
+fi
+killall -USR1 lumia-shell 2>/dev/null || true

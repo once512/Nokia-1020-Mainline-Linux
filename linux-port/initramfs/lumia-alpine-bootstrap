@@ -1,0 +1,65 @@
+#!/bin/busybox sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+/bin/busybox --install -s /bin
+
+boot_partition=/dev/mmcblk0p21
+boot_dir=/mnt/lumia-boot
+new_root=/alpine
+
+switch_to_alpine() {
+    [ -x "$new_root/init" ] && [ -x "$new_root/bin/busybox" ] &&
+        [ -f "$new_root/etc/alpine-release" ] || return 1
+    mount --move /dev "$new_root/dev" || return 1
+    exec switch_root -c /dev/console "$new_root" /init
+}
+
+boot_xfs() {
+    uuid=$(cat /etc/lumia-xfs-root.uuid) || return 1
+    insmod /lib/modules/libcrc32c.ko || return 1
+    insmod /lib/modules/xfs.ko || return 1
+    for partition in /dev/mmcblk0p*; do
+        info=$(blkid "$partition" 2>/dev/null) || continue
+        case "$info" in
+            *" UUID=\"$uuid\""*) ;;
+            *) continue ;;
+        esac
+        if mount -t xfs "$partition" "$new_root"; then
+            echo "[XFS] Found Alpine root on $partition"
+            switch_to_alpine
+            umount "$new_root"
+        fi
+        return 1
+    done
+    return 1
+}
+
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p "$boot_dir" "$new_root"
+for delay in 1 2 3 4 5; do
+    [ -b "$boot_partition" ] && break
+    sleep 1
+done
+
+if [ -s /etc/lumia-xfs-root.uuid ]; then
+    boot_xfs || echo "[XFS] Using the local recovery image"
+fi
+
+if mount -t vfat -o ro "$boot_partition" "$boot_dir"; then
+    payload="$boot_dir/linux/alpine-root.cpio.xz"
+    checksum=$(cat /etc/lumia-alpine.sha256)
+    if [ -f "$payload" ] &&
+       printf '%s  %s\n' "$checksum" "$payload" | sha256sum -c - &&
+       mount -t tmpfs tmpfs "$new_root"; then
+        echo "[ALPINE] Unpacking the local root filesystem"
+        if (cd "$new_root" && set -o pipefail && xzcat "$payload" | cpio -idmu) &&
+           umount "$boot_dir"; then
+            switch_to_alpine
+        fi
+        umount "$new_root"
+    fi
+    umount "$boot_dir" 2>/dev/null || true
+fi
+
+echo "[ALPINE] Starting the USB recovery environment"
+exec /init-recovery

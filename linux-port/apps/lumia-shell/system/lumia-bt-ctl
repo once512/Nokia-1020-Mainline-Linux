@@ -1,0 +1,110 @@
+#!/bin/sh
+# Bluetooth A2DP Manager CLI for lumia-shell (BlueZ 5.86 + BlueALSA)
+# Subcommands:
+#   status               -> print BT power & connected device
+#   scan [seconds]       -> scan nearby BT devices, output MAC|NAME|PAIRED|CONNECTED
+#   list                 -> list known/paired devices without scanning
+#   connect <MAC>        -> trust, pair, connect A2DP audio device & route audio to BT
+#   disconnect <MAC>     -> disconnect device & route audio back to speaker
+#   forget <MAC>         -> remove paired device
+
+set -u
+CMD="${1:-status}"
+ARG2="${2:-}"
+
+ensure_bt() {
+    if ! pidof bluetoothd >/dev/null 2>&1 || ! pidof bluealsa >/dev/null 2>&1; then
+        /usr/local/bin/lumia-bt-start
+    fi
+}
+
+print_devices() {
+    paired_list="$(bluetoothctl devices Paired 2>/dev/null || true)"
+    conn_list="$(bluetoothctl devices Connected 2>/dev/null || true)"
+    bluetoothctl devices 2>/dev/null | while read -r _ mac name; do
+        [ -z "$mac" ] && continue
+        [ -z "$name" ] && name="$mac"
+        # Skip unnamed raw BLE MAC-only advertisements unless already paired/connected
+        mac_dash="$(echo "$mac" | tr ':' '-')"
+        is_p=0
+        is_c=0
+        echo "$paired_list" | grep -q "$mac" && is_p=1
+        echo "$conn_list" | grep -q "$mac" && is_c=1
+        if [ "$is_p" = "0" ] && [ "$is_c" = "0" ] && [ "$name" = "$mac_dash" ]; then
+            continue
+        fi
+        printf '%s|%s|%s|%s\n' "$mac" "$name" "$is_p" "$is_c"
+    done
+}
+
+case "$CMD" in
+    status)
+        if ! pidof bluetoothd >/dev/null 2>&1; then
+            echo "POWER=off"
+            echo "CONNECTED_MAC="
+            echo "CONNECTED_NAME="
+            exit 0
+        fi
+        pwr="$(bluetoothctl show 2>/dev/null | awk '/Powered:/{print $2; exit}')"
+        [ -z "$pwr" ] && pwr="no"
+        cline="$(bluetoothctl devices Connected 2>/dev/null | head -n1)"
+        cmac="$(echo "$cline" | awk '{print $2}')"
+        cname="$(echo "$cline" | cut -d' ' -f3-)"
+        echo "POWER=$pwr"
+        echo "CONNECTED_MAC=$cmac"
+        echo "CONNECTED_NAME=$cname"
+        ;;
+    list)
+        ensure_bt
+        print_devices
+        ;;
+    scan)
+        ensure_bt
+        dur="${ARG2:-5}"
+        btmgmt -i hci0 power on >/dev/null 2>&1 || true
+        bluetoothctl --timeout "$dur" scan on >/dev/null 2>&1 || true
+        print_devices
+        ;;
+    connect)
+        [ -z "$ARG2" ] && { echo "ERR: missing MAC" >&2; exit 1; }
+        ensure_bt
+        btmgmt -i hci0 power on >/dev/null 2>&1 || true
+        # Non-interactive pair + trust + connect with NoInputNoOutput agent
+        {
+            echo "agent NoInputNoOutput"
+            echo "default-agent"
+            echo "trust $ARG2"
+            echo "pair $ARG2"
+            sleep 3
+            echo "connect $ARG2"
+            sleep 3
+            echo "quit"
+        } | bluetoothctl >/tmp/lumia-bt-conn.log 2>&1 || true
+        if bluetoothctl info "$ARG2" 2>/dev/null | grep -q "Connected: yes"; then
+            /usr/local/bin/lumia-audio-route set bt >/dev/null 2>&1 || true
+            cname="$(bluetoothctl info "$ARG2" 2>/dev/null | awk -F': ' '/Name:/{print $2; exit}')"
+            echo "CONNECTED|$ARG2|${cname:-$ARG2}"
+            exit 0
+        else
+            echo "ERR: connect failed for $ARG2" >&2
+            exit 2
+        fi
+        ;;
+    disconnect)
+        [ -z "$ARG2" ] && { echo "ERR: missing MAC" >&2; exit 1; }
+        bluetoothctl disconnect "$ARG2" >/dev/null 2>&1 || true
+        /usr/local/bin/lumia-audio-route set speaker >/dev/null 2>&1 || true
+        echo "DISCONNECTED|$ARG2"
+        ;;
+    forget)
+        [ -z "$ARG2" ] && { echo "ERR: missing MAC" >&2; exit 1; }
+        bluetoothctl disconnect "$ARG2" >/dev/null 2>&1 || true
+        bluetoothctl remove "$ARG2" >/dev/null 2>&1 || true
+        /usr/local/bin/lumia-audio-route set speaker >/dev/null 2>&1 || true
+        echo "REMOVED|$ARG2"
+        ;;
+    *)
+        echo "Usage: $0 status|list|scan|connect|disconnect|forget" >&2
+        exit 1
+        ;;
+esac

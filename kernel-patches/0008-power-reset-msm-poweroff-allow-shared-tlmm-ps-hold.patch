@@ -1,0 +1,43 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 08/19] power: reset: msm-poweroff: Use devm_ioremap() when PS_HOLD overlaps TLMM
+
+On Qualcomm MSM8960, PS_HOLD (0x00800820) sits inside the TLMM pinctrl
+MMIO aperture (0x00800000-0x00803fff), causing
+devm_platform_ioremap_resource()
+to fail with -EBUSY once pinctrl-msm8960 has claimed the region.
+
+Use platform_get_resource() + devm_ioremap() so clean hardware reboot
+works reliably on MSM8960.
+
+Upstream candidate: linux-pm / linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/power/reset/msm-poweroff.c b/drivers/power/reset/msm-poweroff.c
+index c7eb6dc8e..c55b916f3 100644
+--- a/drivers/power/reset/msm-poweroff.c
++++ b/drivers/power/reset/msm-poweroff.c
+@@ -25,9 +25,20 @@ static int do_msm_poweroff(struct sys_off_data *data)
+ 
+ static int msm_restart_probe(struct platform_device *pdev)
+ {
+-	msm_ps_hold = devm_platform_ioremap_resource(pdev, 0);
+-	if (IS_ERR(msm_ps_hold))
+-		return PTR_ERR(msm_ps_hold);
++	struct resource *res;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++
++	/*
++	 * On MSM8960, PS_HOLD (0x00800820) resides inside the TLMM pinctrl
++	 * MMIO window (0x00800000-0x00803fff), so use devm_ioremap() to avoid
++	 * -EBUSY from request_mem_region().
++	 */
++	msm_ps_hold = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!msm_ps_hold)
++		return -ENOMEM;
+ 
+ 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
+ 				      128, do_msm_poweroff, NULL);

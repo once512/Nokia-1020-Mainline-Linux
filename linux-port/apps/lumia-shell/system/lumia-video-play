@@ -1,0 +1,61 @@
+#!/bin/sh
+# Wayland 2D (wlshm) AMOLED Video Player launcher for Nokia Lumia 1020
+# Usage: lumia-video-play <video_file> [landscape|portrait]
+set -u
+
+FILE="${1:-}"
+ORIENT="${2:-landscape}"
+
+if [ -z "$FILE" ] || [ ! -f "$FILE" ]; then
+    echo "ERR: video file not found: $FILE" >&2
+    exit 1
+fi
+
+# Stop any background music mpv instance so TFA9887 ALSA device is free
+if [ -f /run/lumia-music.pid ]; then
+    mpid="$(cat /run/lumia-music.pid 2>/dev/null || true)"
+    [ -n "$mpid" ] && kill "$mpid" 2>/dev/null || true
+    rm -f /run/lumia-music.pid /run/lumia-mpv.sock
+    sleep 0.15
+fi
+
+# Audio route flags (TFA9887 CoolFlux speaker or BlueALSA A2DP)
+AUDIO_ARGS="$(/usr/local/bin/lumia-audio-route mpv-args)"
+
+# Ensure Wayland environment is set
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/lumia-xdg}"
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    WAYLAND_DISPLAY="$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v lock | head -n1 | xargs basename 2>/dev/null || echo wayland-1)"
+    export WAYLAND_DISPLAY
+fi
+
+# Prefer Adreno 225 GLES2 hardware shader scaling/rotation (zero dropped frames, full AMOLED fill!)
+if [ -c /dev/dri/renderD128 ] && [ -e /usr/lib/dri/msm_dri.so ] && [ "$(cat /run/lumia-gpu-mode 2>/dev/null)" != "pixman" ]; then
+    ROT=90
+    [ "$ORIENT" = "portrait" ] && ROT=0
+    exec /usr/bin/mpv \
+        --no-config --no-terminal --load-scripts=no \
+        --vo=gpu --gpu-api=opengl --opengl-es=yes --video-rotate="$ROT" --fs \
+        --vd-lavc-threads=2 --framedrop=vo \
+        --no-osc --osd-level=1 --osd-bar-align-y=0.88 --osd-font-size=32 \
+        --input-conf=/etc/lumia/mpv/input.conf \
+        $AUDIO_ARGS \
+        "$FILE"
+fi
+
+# Fallback: Wayland 2D wlshm
+if [ "$ORIENT" = "portrait" ]; then
+    VF="scale=w=768:h=-2:flags=fast_bilinear"
+else
+    VF="scale=w=854:h=480:force_original_aspect_ratio=decrease:flags=fast_bilinear,transpose=1"
+fi
+
+exec /usr/bin/mpv \
+    --no-config --no-terminal --load-scripts=no \
+    --vo=wlshm --fs --profile=fast --sws-fast=yes --sws-scaler=point \
+    --video-unscaled=yes --vf="$VF" \
+    --vd-lavc-threads=2 --framedrop=vo \
+    --no-osc --osd-level=1 --osd-bar-align-y=0.88 --osd-font-size=32 \
+    --input-conf=/etc/lumia/mpv/input.conf \
+    $AUDIO_ARGS \
+    "$FILE"

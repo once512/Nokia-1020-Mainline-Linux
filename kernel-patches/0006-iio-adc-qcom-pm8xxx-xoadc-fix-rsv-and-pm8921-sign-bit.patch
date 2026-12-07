@@ -1,0 +1,55 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 06/19] iio: adc: qcom-pm8xxx-xoadc: Fix amux_ip_rsv propagation and PM8921 offset-binary sign
+
+Fix two bugs in qcom-pm8xxx-xoadc.c that caused wildly inaccurate voltage
+and thermistor readings on PM8921:
+
+1. pm8xxx_xoadc_parse_channel() neither copied hwchan->amux_ip_rsv into
+   ch->amux_ip_rsv nor stored the DT-parsed rsv value into
+  ch->amux_ip_rsv,
+   leaving amux_ip_rsv stuck at 0.
+2. On PM8921 (second_level_mux), the XOADC returns 16-bit signed two's
+   complement codes (0V ~= 0xC14F, 0.625V ~= 0xF297, 1.25V ~= 0x23DF).
+   XOR with 0x8000 to convert to monotonic unsigned offset-binary before
+   linear calibration.
+
+Verified on Nokia Lumia 1020 PM8921: 625 mV ref reads 624.85 mV, 1250 mV
+ref reads 1250.10 mV (<0.02% error).
+Upstream candidate: linux-iio / linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/iio/adc/qcom-pm8xxx-xoadc.c b/drivers/iio/adc/qcom-pm8xxx-xoadc.c
+index 9e1112f5a..c8aa83f24 100644
+--- a/drivers/iio/adc/qcom-pm8xxx-xoadc.c
++++ b/drivers/iio/adc/qcom-pm8xxx-xoadc.c
+@@ -552,6 +552,13 @@ static int pm8xxx_read_channel_rsv(struct pm8xxx_xoadc *adc,
+ 		goto unlock;
+ 	msb = val;
+ 	*adc_code = (msb << 8) | lsb;
++	/*
++	 * PM8921 XOADC outputs 16-bit signed two's complement values
++	 * (e.g. 0V ~= 0xC14F, 0.625V ~= 0xF297, 1.25V ~= 0x23DF, 1.8V ~= 0x4FE9).
++	 * Convert to monotonic unsigned offset-binary for linear calibration.
++	 */
++	if (adc->variant->second_level_mux)
++		*adc_code ^= 0x8000;
+ 
+ 	/* Turn off the ADC by setting the arbiter to 0 twice */
+ 	ret = regmap_write(adc->map, ADC_ARB_USRP_CNTRL, 0);
+@@ -772,6 +779,7 @@ static int pm8xxx_xoadc_parse_channel(struct device *dev,
+ 	}
+ 	ch->name = name;
+ 	ch->hwchan = hwchan;
++	ch->amux_ip_rsv = hwchan->amux_ip_rsv;
+ 	/* Everyone seems to use absolute calibration except in special cases */
+ 	ch->calibration = VADC_CALIB_ABSOLUTE;
+ 	/* Everyone seems to use default ("type 2") decimation */
+@@ -787,6 +795,7 @@ static int pm8xxx_xoadc_parse_channel(struct device *dev,
+ 			dev_err(dev, "%s invalid RSV value %d\n", name, rsv);
+ 			return -EINVAL;
+ 		}
++		ch->amux_ip_rsv = rsv;
+ 	}
+ 
+ 	/* Optional decimation, if omitted we use the default */

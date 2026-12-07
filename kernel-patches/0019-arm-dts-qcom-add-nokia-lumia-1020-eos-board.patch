@@ -1,0 +1,1564 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 19/19] ARM: dts: qcom: Add Nokia Lumia 1020 (RM-875 / eos) MSM8960 device tree
+
+Add device tree support for the Nokia Lumia 1020 (RM-875 / codename
+eos) based on Qualcomm MSM8960 + PM8921, plus add the mmcc label in
+qcom-msm8960.dtsi.
+
+Covers: dual-core Krait SMP (qcom,mppark), 4.5" 768x1280 Samsung Tanya
+AMOLED (MDP4 + DSI0), Adreno 225 GPU (4300000.gpu, 27-320 MHz safe
+nominal OPP table), Synaptics S3400 10-point touch + capacitive keys,
+WCN3660 RIVA Wi-Fi/BT, QDSP6 ADSP + SLIMbus WCD9310 + TFA9887 speaker,
+PM8921 regulators/XOADC/charger/keys, eMMC SDCC1 BAM DMA, USB HS1,
+sensors (KXCJK/L3GD20S/AK8975/APDS9900/NFC), and 41.5 MP Galileo2
+camera + LC898111A OIS + Mansell Xenon/AF-LED nodes.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/arch/arm/boot/dts/qcom/Makefile b/arch/arm/boot/dts/qcom/Makefile
+index f06c6d425..cc668602d 100644
+--- a/arch/arm/boot/dts/qcom/Makefile
++++ b/arch/arm/boot/dts/qcom/Makefile
+@@ -41,6 +41,7 @@ dtb-$(CONFIG_ARCH_QCOM) += \
+ 	qcom-msm8926-motorola-peregrine.dtb \
+ 	qcom-msm8926-samsung-matisselte.dtb \
+ 	qcom-msm8960-cdp.dtb \
++	qcom-msm8960-nokia-eos.dtb \
+ 	qcom-msm8960-samsung-expressatt.dtb \
+ 	qcom-msm8974-lge-nexus5-hammerhead.dtb \
+ 	qcom-msm8974-samsung-hlte.dtb \
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm8960.dtsi b/arch/arm/boot/dts/qcom/qcom-msm8960.dtsi
+index ebc43c5c6..46ede9bbd 100644
+--- a/arch/arm/boot/dts/qcom/qcom-msm8960.dtsi
++++ b/arch/arm/boot/dts/qcom/qcom-msm8960.dtsi
+@@ -158,7 +158,7 @@ lcc: clock-controller@28000000 {
+ 				      "pcm_codec_clk";
+ 		};
+ 
+-		clock-controller@4000000 {
++		mmcc: clock-controller@4000000 {
+ 			compatible = "qcom,mmcc-msm8960";
+ 			reg = <0x4000000 0x1000>;
+ 			#clock-cells = <1>;
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm8960-nokia-eos.dts b/arch/arm/boot/dts/qcom/qcom-msm8960-nokia-eos.dts
+new file mode 100644
+index 0000000..2f020b4
+--- /dev/null
++++ b/arch/arm/boot/dts/qcom/qcom-msm8960-nokia-eos.dts
+@@ -0,0 +1,1516 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Device Tree for Nokia Lumia 1020 (RM-875, codename "eos", HW rev 4402)
++ * SoC: Qualcomm Snapdragon S4 Plus MSM8960 + PM8921 PMIC (2 GB RAM, 32 GB eMMC)
++ *
++ * Every bus address, I2C 7-bit address, TLMM/PM8921 GPIO, IRQ, clock, and
++ * PM8921 regulator voltage is verified directly from RM-875 Windows Phone 8.1
++ * ACPI tables (DSDT, SSDT, PEP0) and live UEFI EFIESP/DPP dumps.
++ *
++ * Runtime properties patched in-place by lumia_boot.efi before ExitBootServices:
++ *   - /memory@80000000 : reg (up to 16 clean UEFI DDR banks >= PHYS_OFFSET)
++ *   - /reserved-memory/framebuffer@deadbeef : reg (live GOP FrameBufferBase/Size)
++ *   - /chosen : linux,initrd-start, linux,initrd-end
++ *   - /chosen/framebuffer0 : reg, width, height, stride, format
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/clock/qcom,mmcc-msm8960.h>
++#include <dt-bindings/clock/qcom,lcc-msm8960.h>
++#include <dt-bindings/clock/qcom,rpmcc.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/input/gpio-keys.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
++#include <dt-bindings/reset/qcom,gcc-msm8960.h>
++#include <dt-bindings/soc/qcom,apr.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
++
++#include "qcom-msm8960.dtsi"
++#include "pm8921.dtsi"
++
++/ {
++	model = "Nokia Lumia 1020 (RM-875 / eos)";
++	compatible = "nokia,eos", "qcom,msm8960";
++	chassis-type = "handset";
++
++	aliases {
++		serial0 = &gsbi5_serial;
++		mmc0 = &sdcc1;
++	};
++
++	sound {
++		compatible = "nokia,eos-audio";
++		model = "Lumia 1020";
++		pinctrl-names = "default";
++		pinctrl-0 = <&speaker_mi2s_state>;
++		clocks = <&lcc MI2S_OSR_CLK>, <&lcc MI2S_BIT_CLK>;
++		clock-names = "mi2s-osr", "mi2s-bit";
++		assigned-clocks = <&lcc MI2S_OSR_CLK>, <&lcc MI2S_BIT_CLK>;
++		assigned-clock-parents = <0>, <&lcc MI2S_BIT_DIV_CLK>;
++		assigned-clock-rates = <3072000 1536000>;
++
++		capture-dai-link {
++			link-name = "MultiMedia1";
++			cpu {
++				sound-dai = <&q6asm_dais MSM_FRONTEND_DAI_MULTIMEDIA1>;
++			};
++		};
++
++		slimbus-capture-dai-link {
++			link-name = "SLIMBUS_0_TX";
++			cpu {
++				sound-dai = <&q6afe_dais SLIMBUS_0_TX>;
++			};
++			platform {
++				sound-dai = <&q6adm_routing>;
++			};
++			codec {
++				sound-dai = <&tabla>;
++			};
++		};
++
++		playback-dai-link {
++			link-name = "MultiMedia2";
++			cpu {
++				sound-dai = <&q6asm_dais MSM_FRONTEND_DAI_MULTIMEDIA2>;
++			};
++		};
++
++		mi2s-playback-dai-link {
++			link-name = "PRI_MI2S_RX";
++			cpu {
++				sound-dai = <&q6afe_dais PRIMARY_MI2S_RX>;
++			};
++			platform {
++				sound-dai = <&q6adm_routing>;
++			};
++			codec {
++				sound-dai = <&maximus>;
++			};
++		};
++	};
++
++	/*
++	 * Windows Phone 8.1 Qualcomm UEFI (MpParkDxe.dll) boots CPU1 during POST
++	 * and parks it in an ACPI MP Parking Protocol v1 loop at 0x80302000
++	 * (verified from ACPI MADT + live physical RAM dump).
++	 */
++	cpus {
++		cpu@0 {
++			enable-method = "qcom,mppark";
++			qcom,parked-addr = <0x80301000>;
++		};
++
++		cpu@1 {
++			enable-method = "qcom,mppark";
++			qcom,parked-addr = <0x80302000>;
++		};
++	};
++
++	/*
++	 * 16 (base, size) slots patched in-place by lumia_boot.efi from live
++	 * UEFI GetMemoryMap() so Linux never touches TZ/RPM/SMEM/Modem/FB memory.
++	 */
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0x80000000 0x10000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>,
++		      <0x00000000 0x00000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/* Patched in-place by lumia_boot.efi with live GOP FrameBufferBase/Size */
++		fb_reserved: framebuffer@deadbeef {
++			reg = <0xdeadbeef 0x003c0000>;
++			no-map;
++		};
++
++		/* DSDT Device (SMEM): 0x80000000 len 0x200000 */
++		smem_region: smem@80000000 {
++			reg = <0x80000000 0x00200000>;
++			no-map;
++		};
++
++		/* qcwcnss8960.mbn ELF LOAD 0x8f000000..0x8f4431a0 (inside UEFI Rsvd 0x88E00000..0x90000000) */
++		wcnss_mem: wcnss@8f000000 {
++			reg = <0x8f000000 0x00700000>;
++			no-map;
++		};
++
++		/* qcadsp8960.mbn occupies 0x8da00000..0x8e1affff. */
++		adsp_mem: adsp@8da00000 {
++			reg = <0x8da00000 0x00800000>;
++			no-map;
++		};
++	};
++
++	chosen {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		bootargs = "console=tty0 fbcon=font:TER16x32 consoleblank=0 cma=160M clk_ignore_unused pd_ignore_unused loglevel=8 ignore_loglevel panic=30";
++		stdout-path = "serial0:115200n8";
++
++		/* Patched in-place by lumia_boot.efi */
++		linux,initrd-start = <0x11111111>;
++		linux,initrd-end = <0x22222222>;
++
++		/*
++		 * Phase 2A display: UEFI GOP Simple Framebuffer (768x1280 AMOLED Tanya).
++		 * All geometry & address fields are patched in-place by lumia_boot.efi.
++		 */
++		framebuffer0 {
++			compatible = "simple-framebuffer";
++			reg = <0xdeadbeef 0x003c0000>;
++			width = <768>;
++			height = <1280>;
++			stride = <3072>;
++			format = "x8r8g8b8";
++			status = "okay";
++		};
++	};
++
++	/*
++	 * Physical hardware keys verified from DSDT Device (BTN0):
++	 *   pinctrl-ssbi-gpio (pm8921_gpio) uses 1-based DT pin numbers (1..44):
++	 *   1-based PM8921 GPIO = (acpi_pin - 0x00C0) + 1
++	 *   Power key is handled natively by pm8921-pwrkey in pm8921.dtsi.
++	 */
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		key-volume-up {
++			label = "Volume Up";
++			linux,code = <KEY_VOLUMEUP>;
++			/* PM01 0x00C7 -> PM8921 1-based GPIO 8 */
++			gpios = <&pm8921_gpio 8 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++			wakeup-source;
++		};
++
++		key-volume-down {
++			label = "Volume Down";
++			linux,code = <KEY_VOLUMEDOWN>;
++			/* PM01 0x00C5 -> PM8921 1-based GPIO 6 */
++			gpios = <&pm8921_gpio 6 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++		};
++
++		key-camera-focus {
++			label = "Camera Half-Press Focus";
++			linux,code = <KEY_CAMERA_FOCUS>;
++			/* PM01 0x00C1 -> PM8921 1-based GPIO 2 */
++			gpios = <&pm8921_gpio 2 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++			wakeup-source;
++		};
++
++		key-camera-shutter {
++			label = "Camera Full-Press Shutter";
++			linux,code = <KEY_CAMERA>;
++			/* PM01 0x00C0 -> PM8921 1-based GPIO 1 */
++			gpios = <&pm8921_gpio 1 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++			wakeup-source;
++		};
++	};
++
++	/*
++	 * Nokia SisuX LRA Vibrator Enable (DSDT Device VIB1: PM01 0x00D3 = PM8921 1-based GPIO 20)
++	 */
++	vibra_amp_en: regulator-vibra-amp {
++		compatible = "regulator-fixed";
++		regulator-name = "sisux-vibra-amp-en";
++		gpio = <&pm8921_gpio 20 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	/*
++	 * Shared Memory, SMSM state machine & TrustZone SCM (verified from DSDT SMEM/SMD0/RIVA)
++	 */
++	sfpb_mutex: hwmutex {
++		compatible = "qcom,sfpb-mutex";
++		syscon = <&sfpb_wrapper_mutex 0x604 0x4>;
++		#hwlock-cells = <1>;
++	};
++
++	smem {
++		compatible = "qcom,smem";
++		memory-region = <&smem_region>;
++		hwlocks = <&sfpb_mutex 3>;
++	};
++
++	smsm {
++		compatible = "qcom,smsm";
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		qcom,ipc-1 = <&l2cc 8 4>;
++		qcom,ipc-2 = <&l2cc 8 14>;
++		qcom,ipc-3 = <&l2cc 8 23>;
++		qcom,ipc-4 = <&sps_sic_non_secure 0x4094 0>;
++
++		apps_smsm: apps@0 {
++			reg = <0>;
++			#qcom,smem-state-cells = <1>;
++		};
++
++		modem_smsm: modem@1 {
++			reg = <1>;
++			interrupts = <GIC_SPI 38 IRQ_TYPE_EDGE_RISING>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		q6_smsm: q6@2 {
++			reg = <2>;
++			interrupts = <GIC_SPI 89 IRQ_TYPE_EDGE_RISING>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		wcnss_smsm: wcnss@3 {
++			reg = <3>;
++			interrupts = <GIC_SPI 204 IRQ_TYPE_EDGE_RISING>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		dsps_smsm: dsps@4 {
++			reg = <4>;
++			interrupts = <GIC_SPI 137 IRQ_TYPE_EDGE_RISING>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++	};
++
++	firmware {
++		scm {
++			compatible = "qcom,scm-msm8960", "qcom,scm";
++			clocks = <&rpmcc RPM_DAYTONA_FABRIC_CLK>;
++			clock-names = "core";
++		};
++	};
++
++	/*
++	 * MSM8960 (non-Pro) 5-sensor TSENS thermal zones:
++	 * Verified from live QFPROM 0x404..0x408 (5 non-zero calib bytes: 5a 6c 56 70 6b)
++	 * and RM-875 DSDT TZ0..TZ4 (QCOM2140..QCOM2144).
++	 */
++	thermal-zones {
++		cpu0-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tsens 0>;
++
++			trips {
++				cpu0_alert: trip0 {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu0_hot: trip1 {
++					temperature = <95000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++
++		cpu-cluster-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tsens 1>;
++
++			trips {
++				cpu_cluster_alert: trip0 {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu_cluster_hot: trip1 {
++					temperature = <95000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++
++		cpu1-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tsens 2>;
++
++			trips {
++				cpu1_alert: trip0 {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu1_hot: trip1 {
++					temperature = <95000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++
++		gpu-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tsens 3>;
++
++			trips {
++				gpu_alert: trip0 {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				gpu_hot: trip1 {
++					temperature = <95000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++
++		msm-core-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tsens 4>;
++
++			trips {
++				msm_core_alert: trip0 {
++					temperature = <75000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				msm_core_hot: trip1 {
++					temperature = <95000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++	};
++};
++
++/*
++ * Expose GCC as syscon and attach MSM8960 5-sensor TSENS child node (DSDT IRQ 0xD2 = SPI 178)
++ */
++&gcc {
++	compatible = "qcom,gcc-msm8960", "syscon";
++
++	tsens: thermal-sensor {
++		compatible = "qcom,msm8960-tsens";
++		nvmem-cells = <&tsens_calib>, <&tsens_backup>;
++		nvmem-cell-names = "calib", "calib_backup";
++		interrupts = <GIC_SPI 178 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "uplow";
++		#qcom,sensors = <5>;
++		#thermal-sensor-cells = <1>;
++	};
++};
++
++/*
++ * Additional MSM8960 GSBI controllers present on RM-875 (not yet in upstream qcom-msm8960.dtsi)
++ */
++&soc {
++	/* Qualcomm Adreno 225 3D GPU (live silicon CHIP_ID=0x02020506, GMEM=512K) */
++	gpu: gpu@4300000 {
++		compatible = "qcom,adreno-225.6", "qcom,adreno";
++		reg = <0x04300000 0x20000>;
++		reg-names = "kgsl_3d0_reg_memory";
++		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "kgsl_3d0_irq";
++		clocks = <&mmcc GFX3D_CLK>,
++			 <&mmcc GFX3D_AHB_CLK>,
++			 <&mmcc GFX3D_AXI_CLK>,
++			 <&mmcc GMEM_AXI_CLK>,
++			 <&mmcc MMSS_IMEM_AHB_CLK>,
++			 <&mmcc MMSS_IMEM_AXI_CLK>;
++		clock-names = "core", "iface", "mem", "gmem",
++			      "mem_iface", "imem_axi";
++		operating-points-v2 = <&gpu_opp_table>;
++
++		gpu_opp_table: opp-table {
++			compatible = "operating-points-v2";
++
++			opp-27000000 {
++				opp-hz = /bits/ 64 <27000000>;
++			};
++
++			opp-128000000 {
++				opp-hz = /bits/ 64 <128000000>;
++			};
++
++			opp-200000000 {
++				opp-hz = /bits/ 64 <200000000>;
++			};
++
++			opp-266667000 {
++				opp-hz = /bits/ 64 <266667000>;
++			};
++
++			opp-320000000 {
++				opp-hz = /bits/ 64 <320000000>;
++			};
++		};
++	};
++
++	csireceiver@4800000 {
++		compatible = "nokia,eos-csi-probe";
++		reg = <0x04800000 0x400>, <0x04800c00 0x400>,
++		      <0x04800800 0x400>, <0x04500000 0x760>;
++		reg-names = "csid", "csiphy", "ispif", "vfe";
++		clocks = <&mmcc CSI_AHB_CLK>, <&mmcc CSI0_CLK>,
++			 <&mmcc CSI0_PHY_CLK>, <&mmcc CSIPHY0_TIMER_CLK>,
++			 <&mmcc CSI_RDI_CLK>, <&mmcc CSI_PIX_CLK>,
++			 <&mmcc CSI_PIX1_CLK>, <&mmcc CSI_RDI1_CLK>,
++			 <&mmcc CSI_RDI2_CLK>, <&mmcc VFE_CLK>,
++			 <&mmcc VFE_AHB_CLK>, <&mmcc VFE_AXI_CLK>,
++			 <&mmcc VFE_CSI_CLK>;
++		clock-names = "iface", "core", "phy", "timer",
++			      "rdi0", "pix0", "pix1", "rdi1", "rdi2",
++			      "vfe-core", "vfe-ahb", "vfe-axi", "vfe-csi";
++		assigned-clocks = <&mmcc CSI0_SRC>, <&mmcc CSIPHYTIMER_SRC>,
++				  <&mmcc CSI_RDI_CLK>, <&mmcc VFE_SRC>;
++		assigned-clock-rates = <177780000>, <177780000>, <0>, <266667000>;
++		assigned-clock-parents = <0>, <0>, <&mmcc CSI0_CLK>;
++		nokia,mmcc = <&mmcc>;
++		vdd-supply = <&pm8921_l2>;
++	};
++
++	/* MSM8960 QFPROM eFuses (DSDT GPU0 0x00700000): TSENS calib & speedbin */
++	qfprom: efuse@700000 {
++		compatible = "qcom,msm8960-qfprom", "qcom,qfprom";
++		reg = <0x00700000 0x1000>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		speedbin_efuse: speedbin@c0 {
++			reg = <0xc0 0x4>;
++		};
++
++		tsens_calib: calib@404 {
++			reg = <0x404 0x10>;
++		};
++
++		tsens_backup: backup_calib@414 {
++			reg = <0x414 0x10>;
++		};
++	};
++
++	/* Verified from ResetRuntime.efi (0x00800820) + live silicon read (=1) */
++	pshold: poweroff@800820 {
++		compatible = "qcom,pshold";
++		reg = <0x00800820 0x4>;
++	};
++
++	/* DSDT Device (SMEM): 0x01200604 (SFPB mutex) & 0x12104094 (SPS SIC) */
++	sfpb_wrapper_mutex: syscon@1200000 {
++		compatible = "syscon";
++		reg = <0x01200000 0x8000>;
++	};
++
++	sps_sic_non_secure: sps-sic-non-secure@12100000 {
++		compatible = "syscon";
++		reg = <0x12100000 0x10000>;
++	};
++
++	/* ACPI SLM1: controller registers, pad slew and GIC interrupt 0x41. */
++	slimbus: slim@28080000 {
++		compatible = "qcom,apq8064-slim", "qcom,slim";
++		reg = <0x28080000 0x4000>, <0x0080207c 0x4>, <0x28084000 0x2000>;
++		reg-names = "ctrl", "slew", "bam";
++		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&lcc SLIMBUS_SRC>, <&lcc AUDIO_SLIMBUS_CLK>, <&lcc SPS_SLIMBUS_CLK>;
++		clock-names = "iface", "core", "bam";
++		pinctrl-names = "default";
++		pinctrl-0 = <&slimbus_default_state>;
++		#address-cells = <2>;
++		#size-cells = <0>;
++
++		tabla: audio-codec@1,0 {
++			compatible = "slim217,60";
++			reg = <1 0>;
++			#sound-dai-cells = <0>;
++			reset-gpios = <&pm8921_gpio 34 GPIO_ACTIVE_LOW>;
++			clocks = <&lcc CODEC_I2S_SPKR_OSR_CLK>;
++			clock-names = "mclk";
++			assigned-clocks = <&lcc CODEC_I2S_SPKR_OSR_CLK>;
++			assigned-clock-rates = <12288000>;
++			vdd-io-supply = <&pm8921_s4>;
++			vdd-analog-supply = <&pm8921_s1>;
++			vdd-digital-supply = <&pm8921_l25>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&tabla_mclk_default_state>, <&tabla_reset_default_state>;
++		};
++	};
++
++	adsp: remoteproc@28400000 {
++		compatible = "nokia,eos-adsp";
++		reg = <0x28400000 0x20000>;
++		memory-region = <&adsp_mem>;
++		firmware-name = "qcom/msm8960/nokia/eos/adsp.mdt";
++
++		clocks = <&gcc ADM0_CLK>, <&gcc ADM0_PBUS_CLK>, <&cxo_board>;
++		clock-names = "adm", "adm-pbus", "xo";
++		vdd-supply = <&pm8921_l26>;
++
++		smd-edge {
++			interrupts = <GIC_SPI 90 IRQ_TYPE_EDGE_RISING>;
++			qcom,ipc = <&l2cc 8 15>;
++			qcom,smd-edge = <1>;
++			label = "lpass";
++
++			apr {
++				compatible = "qcom,apr-v2";
++				qcom,smd-channels = "apr_audio_svc";
++				qcom,domain = <APR_DOMAIN_ADSP>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				service@3 {
++					compatible = "qcom,q6core";
++					reg = <APR_SVC_ADSP_CORE>;
++				};
++
++				service@4 {
++					compatible = "qcom,q6afe";
++					reg = <APR_SVC_AFE>;
++
++					q6afe_dais: dais {
++						compatible = "qcom,q6afe-dais";
++						#address-cells = <1>;
++						#size-cells = <0>;
++						#sound-dai-cells = <1>;
++
++						dai@10 {
++							reg = <PRIMARY_MI2S_RX>;
++							qcom,sd-lines = <1>;
++						};
++					};
++				};
++
++				service@7 {
++					compatible = "qcom,q6asm";
++					reg = <APR_SVC_ASM>;
++
++					q6asm_dais: dais {
++						compatible = "qcom,q6asm-dais";
++						#address-cells = <1>;
++						#size-cells = <0>;
++						#sound-dai-cells = <1>;
++
++						dai@0 {
++							reg = <0>;
++							direction = <Q6ASM_DAI_TX>;
++						};
++
++						dai@1 {
++							reg = <1>;
++							direction = <Q6ASM_DAI_RX>;
++						};
++					};
++				};
++
++				service@8 {
++					compatible = "qcom,q6adm";
++					reg = <APR_SVC_ADM>;
++
++					q6adm_routing: routing {
++						compatible = "qcom,q6adm-routing";
++						#sound-dai-cells = <0>;
++					};
++				};
++			};
++		};
++	};
++
++	/*
++	 * WCN3660 / RIVA Wireless Connectivity Subsystem (Wi-Fi + Bluetooth)
++	 * Rails & IRQs verified from DSDT PEP0 (\_SB.RIVA), Device (SMD0), Device (RIVA):
++	 *   vdddig = pm8921_lvs1 (Nokia RM-875 specific!)
++	 *   vddxo  = pm8921_l4 (1.8V), vddrfa = pm8921_s2 (1.3V), vddpa = pm8921_l10 (2.9V)
++	 */
++	riva: riva-pil@3200800 {
++		compatible = "qcom,riva-pil";
++		reg = <0x03200800 0x1000>, <0x03202000 0x2000>, <0x03204000 0x100>;
++		reg-names = "ccu", "dxe", "pmu";
++
++		interrupts-extended = <&intc GIC_SPI 199 IRQ_TYPE_EDGE_RISING>,
++				      <&wcnss_smsm 6 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "wdog", "fatal";
++
++		memory-region = <&wcnss_mem>;
++		firmware-name = "wcnss.mdt";
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&riva_wlan_pin_a>, <&riva_bt_pin_a>;
++
++		vddcx-supply = <&pm8921_s3>;
++		vddmx-supply = <&pm8921_l24>;
++		vddpx-supply = <&pm8921_s4>;
++
++		status = "okay";
++
++		iris {
++			compatible = "qcom,wcn3660";
++			clocks = <&cxo_board>;
++			clock-names = "xo";
++			vddxo-supply = <&pm8921_l4>;
++			vddrfa-supply = <&pm8921_s2>;
++			vddpa-supply = <&pm8921_l10>;
++			vdddig-supply = <&pm8921_lvs1>;
++		};
++
++		smd-edge {
++			interrupts = <GIC_SPI 198 IRQ_TYPE_EDGE_RISING>;
++			qcom,ipc = <&l2cc 8 25>;
++			qcom,smd-edge = <6>;
++			label = "riva";
++
++			wcnss {
++				compatible = "qcom,riva-wlan-ctrl";
++				qcom,smd-channels = "WLAN_CTRL";
++				qcom,mmio = <&riva>;
++
++				bluetooth {
++					compatible = "qcom,wcnss-bt";
++					/*
++					 * Locally-administered default BD_ADDR (02:10:20:89:60:21, LE).
++					 * Replace with your device's factory address from DPP
++					 * (BT.PROVISION) or patch via bootloader.
++					 */
++					local-bd-address = [21 60 89 20 10 02];
++				};
++
++				wifi {
++					compatible = "qcom,wcnss-wlan";
++					interrupts = <GIC_SPI 203 IRQ_TYPE_LEVEL_HIGH>,
++						     <GIC_SPI 202 IRQ_TYPE_LEVEL_HIGH>;
++					interrupt-names = "tx", "rx";
++					qcom,smem-states = <&apps_smsm 10>, <&apps_smsm 9>;
++					qcom,smem-state-names = "tx-enable", "tx-rings-empty";
++					/*
++					 * Locally-administered default WLAN MAC (02:10:20:89:60:20).
++					 * Replace with your device's factory address from DPP
++					 * (WLAN.PROVISION) or patch via bootloader.
++					 */
++					local-mac-address = [02 10 20 89 60 20];
++				};
++			};
++		};
++	};
++
++	/* Supply sleep_clk to KPSS WDT so qcom_wdt probes cleanly */
++	timer@200a000 {
++		clocks = <&sleep_clk>;
++	};
++
++	/* SDCC1 SPS BAM DMA (verified live at 0x12402000; fixes PIO multi-block write hang!) */
++	sdcc1bam: dma-controller@12402000 {
++		compatible = "qcom,bam-v1.3.0";
++		reg = <0x12402000 0x8000>;
++		interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&gcc SDC1_H_CLK>;
++		clock-names = "bam_clk";
++		#dma-cells = <1>;
++		qcom,ee = <0>;
++	};
++
++	/*
++	 * Native DRM/KMS Display Subsystem:
++	 * MDP4 (0x05100000) -> MIPI DSI0 Command Mode (0x04700000) ->
++	 * DSI 28nm 8960 PHY (0x04700200) -> Samsung "Tanya" 768x1280 AMOLED
++	 */
++	mmss_sfpb: syscon@5700000 {
++		compatible = "syscon";
++		reg = <0x05700000 0x70>;
++	};
++
++	dsi0_phy: phy@4700200 {
++		compatible = "qcom,dsi-phy-28nm-8960";
++		#clock-cells = <1>;
++		#phy-cells = <0>;
++		reg = <0x04700200 0x100>,
++		      <0x04700300 0x200>,
++		      <0x04700500 0x5c>;
++		reg-names = "dsi_pll", "dsi_phy", "dsi_phy_regulator";
++		clock-names = "iface", "ref";
++		clocks = <&mmcc DSI_S_AHB_CLK>,
++			 <&pxo_board>;
++		vddio-supply = <&pm8921_lvs4>;
++		status = "okay";
++	};
++
++	dsi0: dsi@4700000 {
++		compatible = "qcom,apq8064-dsi-ctrl", "qcom,mdss-dsi-ctrl";
++		#address-cells = <1>;
++		#size-cells = <0>;
++		interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
++		reg = <0x04700000 0x200>;
++		reg-names = "dsi_ctrl";
++		clocks = <&mmcc DSI_M_AHB_CLK>,
++			 <&mmcc DSI_S_AHB_CLK>,
++			 <&mmcc AMP_AHB_CLK>,
++			 <&mmcc DSI_CLK>,
++			 <&mmcc DSI1_BYTE_CLK>,
++			 <&mmcc DSI_PIXEL_CLK>,
++			 <&mmcc DSI1_ESC_CLK>;
++		clock-names = "iface", "bus", "core_mmss",
++			      "src", "byte", "pixel", "core";
++		assigned-clocks = <&mmcc DSI1_BYTE_SRC>,
++				  <&mmcc DSI1_ESC_SRC>,
++				  <&mmcc DSI_SRC>,
++				  <&mmcc DSI_PIXEL_SRC>;
++		assigned-clock-parents = <&dsi0_phy 0>,
++					 <&dsi0_phy 0>,
++					 <&dsi0_phy 1>,
++					 <&dsi0_phy 1>;
++		syscon-sfpb = <&mmss_sfpb>;
++		phys = <&dsi0_phy>;
++		vdda-supply = <&pm8921_l2>;
++		avdd-supply = <&pm8921_s8>;
++		vddio-supply = <&pm8921_lvs4>;
++		status = "okay";
++
++		/* DSDT DISP: Samsung Tanya (0x00FE00C2) AMOLED, Reset PM8921 1-based GPIO 43 */
++		panel@0 {
++			compatible = "nokia,eos-tanya-panel";
++			reg = <0>;
++			vddio-supply = <&pm8921_lvs4>;
++			vci-supply = <&pm8921_s8>;
++			vdd-supply = <&pm8921_l23>;
++			reset-gpios = <&pm8921_gpio 43 GPIO_ACTIVE_LOW>;
++
++			port {
++				panel_in: endpoint {
++					remote-endpoint = <&dsi0_out>;
++				};
++			};
++		};
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				dsi0_in: endpoint {
++					remote-endpoint = <&mdp_dsi1_out>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++				dsi0_out: endpoint {
++					remote-endpoint = <&panel_in>;
++					data-lanes = <0 1 2 3>;
++				};
++			};
++		};
++	};
++
++	mdp: display-controller@5100000 {
++		compatible = "qcom,mdp4";
++		reg = <0x05100000 0xf0000>;
++		interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&mmcc MDP_CLK>,
++			 <&mmcc MDP_AHB_CLK>,
++			 <&mmcc MDP_AXI_CLK>,
++			 <&mmcc MDP_LUT_CLK>,
++			 <&mmcc HDMI_TV_CLK>,
++			 <&mmcc MDP_TV_CLK>;
++		clock-names = "core_clk",
++			      "iface_clk",
++			      "bus_clk",
++			      "lut_clk",
++			      "hdmi_clk",
++			      "tv_clk";
++		status = "okay";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@1 {
++				reg = <1>;
++				mdp_dsi1_out: endpoint {
++					remote-endpoint = <&dsi0_in>;
++				};
++			};
++		};
++	};
++
++	gsbi4: gsbi@16300000 {
++		compatible = "qcom,gsbi-v1.0.0";
++		cell-index = <4>;
++		reg = <0x16300000 0x100>;
++		clocks = <&gcc GSBI4_H_CLK>;
++		clock-names = "iface";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++		qcom,mode = <GSBI_PROT_I2C>;
++		status = "okay";
++
++		gsbi4_i2c: i2c@16380000 {
++			compatible = "qcom,i2c-qup-v1.1.1";
++			reg = <0x16380000 0x1000>;
++			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&gcc GSBI4_QUP_CLK>, <&gcc GSBI4_H_CLK>;
++			clock-names = "core", "iface";
++			pinctrl-names = "default";
++			pinctrl-0 = <&i2c4_default_state>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			camera@10 {
++				compatible = "nokia,eos-galileo2";
++				reg = <0x10>;
++				clocks = <&mmcc CAMCLK0_CLK>;
++				assigned-clocks = <&mmcc CAMCLK0_SRC>;
++				assigned-clock-rates = <9600000>;
++				pinctrl-names = "default";
++				pinctrl-0 = <&rear_camera_mclk_state>;
++				reset-gpios = <&msmgpio 107 GPIO_ACTIVE_LOW>;
++				front-reset-gpios = <&msmgpio 76 GPIO_ACTIVE_LOW>;
++				vio-supply = <&pm8921_s4>;
++				vcore-supply = <&pm8921_l2>;
++				vana-supply = <&pm8921_l8>;
++			};
++
++			/* DSDT FLSH (QCOM0705): Nokia Mansell Xenon + AF-Assist LED flash @ 0x28 */
++			flash@28 {
++				compatible = "nokia,eos-mansell-flash";
++				reg = <0x28>;
++				txmask-gpios = <&msmgpio 1 GPIO_ACTIVE_HIGH>;
++				aux-gpios = <&msmgpio 2 GPIO_ACTIVE_HIGH>;
++			};
++
++			/* ON Semi LC898111A Ball-Bearing OIS DSP @ 0x3E */
++			ois@3e {
++				compatible = "onnn,lc898111a-nokia-eos";
++				reg = <0x3e>;
++			};
++		};
++	};
++
++	gsbi10: gsbi@1a200000 {
++		compatible = "qcom,gsbi-v1.0.0";
++		cell-index = <10>;
++		reg = <0x1a200000 0x100>;
++		clocks = <&gcc GSBI10_H_CLK>;
++		clock-names = "iface";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++		qcom,mode = <GSBI_PROT_I2C>;
++		status = "okay";
++
++		gsbi10_i2c: i2c@1a280000 {
++			compatible = "qcom,i2c-qup-v1.1.1";
++			reg = <0x1a280000 0x1000>;
++			interrupts = <GIC_SPI 192 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&gcc GSBI10_QUP_CLK>, <&gcc GSBI10_H_CLK>;
++			clock-names = "core", "iface";
++			pinctrl-names = "default";
++			pinctrl-0 = <&i2c10_default_state>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			/* DSDT NFC1: NXP PN544C3 @ 0x2B, IRQ TLMM 106, EN PM8921 1-based GPIO 7, FWDL TLMM 18 */
++			nfc@2b {
++				compatible = "nxp,pn544-i2c";
++				reg = <0x2b>;
++				interrupt-parent = <&msmgpio>;
++				interrupts = <106 IRQ_TYPE_EDGE_RISING>;
++				enable-gpios = <&pm8921_gpio 7 GPIO_ACTIVE_HIGH>;
++				firmware-gpios = <&msmgpio 18 GPIO_ACTIVE_HIGH>;
++			};
++		};
++	};
++
++	gsbi12: gsbi@12480000 {
++		compatible = "qcom,gsbi-v1.0.0";
++		cell-index = <12>;
++		reg = <0x12480000 0x100>;
++		clocks = <&gcc GSBI12_H_CLK>;
++		clock-names = "iface";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++		qcom,mode = <GSBI_PROT_I2C>;
++		status = "okay";
++
++		gsbi12_i2c: i2c@124a0000 {
++			compatible = "qcom,i2c-qup-v1.1.1";
++			reg = <0x124a0000 0x1000>;
++			interrupts = <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&gcc GSBI12_QUP_CLK>, <&gcc GSBI12_H_CLK>;
++			clock-names = "core", "iface";
++			pinctrl-names = "default";
++			pinctrl-0 = <&i2c12_default_state>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			/* SSDT MAG1: ALPS HSCDTD008A Magnetometer (WIA=0x49) */
++			magnetometer@f {
++				compatible = "alps,hscdtd008a";
++				reg = <0x0f>;
++				avdd-supply = <&pm8921_l9>;
++				dvdd-supply = <&pm8921_s4>;
++				mount-matrix = "0", "0", "1",
++					       "0", "-1", "0",
++					       "1", "0", "0";
++			};
++
++			/* SSDT ACC1: Kionix KXTNK1000 Accelerometer (WIA=0x3B, XOUT=0x10) */
++			accelerometer@1e {
++				compatible = "kionix,kxtnk1000";
++				reg = <0x1e>;
++				interrupt-parent = <&msmgpio>;
++				interrupts = <10 IRQ_TYPE_EDGE_FALLING>;
++				vdd-supply = <&pm8921_l9>;
++				vddio-supply = <&pm8921_s4>;
++				mount-matrix = "-1", "0", "0",
++					       "0", "-1", "0",
++					       "0", "0", "-1";
++			};
++
++			/* SSDT ALS1/PRX1: Avago QPDS_T900 / AMS TMD2771 ALS+Prox */
++			light-sensor@39 {
++				compatible = "amstaos,tmd2771";
++				reg = <0x39>;
++				interrupt-parent = <&msmgpio>;
++				interrupts = <49 IRQ_TYPE_EDGE_FALLING>;
++				vdd-supply = <&pm8921_l9>;
++				vddio-supply = <&pm8921_s4>;
++			};
++
++			/* SSDT BAR1: ST LPS331AP Barometer (WIA=0xBB) */
++			pressure@5d {
++				compatible = "st,lps331ap-press";
++				reg = <0x5d>;
++				vdd-supply = <&pm8921_l9>;
++				vddio-supply = <&pm8921_s4>;
++			};
++
++			/* SSDT GYR1: ST L3GD20S 3-Axis Gyroscope (WIA reg 0x00 = 0xD6) */
++			gyroscope@68 {
++				compatible = "st,l3gd20s-gyro";
++				reg = <0x68>;
++				interrupt-parent = <&msmgpio>;
++				interrupts = <69 IRQ_TYPE_EDGE_RISING>;
++				vdd-supply = <&pm8921_l9>;
++				vddio-supply = <&pm8921_s4>;
++				mount-matrix = "1", "0", "0",
++					       "0", "-1", "0",
++					       "0", "0", "-1";
++			};
++		};
++	};
++};
++
++/*
++ * GSBI1 I2C (0x16080000, IRQ 147, TLMM GPIO 8/9) — NXP TFA9887 Smart Speaker Amp
++ */
++&gsbi1 {
++	qcom,mode = <GSBI_PROT_I2C>;
++	status = "okay";
++
++	gsbi1_i2c: i2c@16080000 {
++		compatible = "qcom,i2c-qup-v1.1.1";
++		reg = <0x16080000 0x1000>;
++		interrupts = <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&gcc GSBI1_QUP_CLK>, <&gcc GSBI1_H_CLK>;
++		clock-names = "core", "iface";
++		pinctrl-names = "default";
++		pinctrl-0 = <&i2c1_default_state>;
++		clock-frequency = <400000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "okay";
++
++		maximus: amplifier@34 {
++			compatible = "nokia,eos-maximus";
++			reg = <0x34>;
++			#sound-dai-cells = <0>;
++			vddd-supply = <&pm8921_s4>;
++		};
++	};
++};
++
++/*
++ * GSBI3 I2C (0x16280000, IRQ 151, TLMM GPIO 16/17) — Synaptics S3400 Touchscreen
++ */
++&gsbi3 {
++	qcom,mode = <GSBI_PROT_I2C>;
++	status = "okay";
++};
++
++&gsbi3_i2c {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/* DSDT TCH1: Synaptics S3400 RMI4 @ 0x4B, IRQ TLMM 11, Reset TLMM 50 */
++	touchscreen@4b {
++		compatible = "syna,rmi4-i2c";
++		reg = <0x4b>;
++		interrupt-parent = <&msmgpio>;
++		interrupts = <11 IRQ_TYPE_EDGE_FALLING>;
++		vdd-supply = <&pm8921_l9>;
++		vio-supply = <&pm8921_lvs4>;
++		syna,startup-delay-ms = <100>;
++
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		rmi4-f01@1 {
++			reg = <0x1>;
++			syna,nosleep-mode = <1>;
++		};
++
++		rmi4-f12@12 {
++			reg = <0x12>;
++			syna,sensor-type = <1>;
++		};
++
++		rmi4-f1a@1a {
++			reg = <0x1a>;
++			linux,keycodes = <KEY_BACK KEY_HOMEPAGE KEY_SEARCH>;
++		};
++	};
++};
++
++/*
++ * GSBI5 UART (0x16440000, IRQ 154) — Debug UART
++ */
++&gsbi5 {
++	qcom,mode = <GSBI_PROT_I2C_UART>;
++	status = "okay";
++};
++
++&gsbi5_serial {
++	status = "okay";
++};
++
++/*
++ * MMCC DSI PLL clock parent wiring
++ */
++&mmcc {
++	clocks = <&pxo_board>,
++		 <&gcc PLL3>,
++		 <&gcc PLL8_VOTE>,
++		 <&dsi0_phy 1>,
++		 <&dsi0_phy 0>,
++		 <0>,
++		 <0>,
++		 <0>;
++};
++
++/*
++ * TLMM Pinctrl states
++ */
++&pm8921_gpio {
++	tabla_reset_default_state: tabla-reset-state {
++		pins = "gpio34";
++		function = PMIC_GPIO_FUNC_NORMAL;
++		power-source = <PM8921_GPIO_S4>;
++		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
++		bias-disable;
++		drive-push-pull;
++		output-high;
++	};
++};
++
++&msmgpio {
++	pinctrl-names = "default";
++	pinctrl-0 = <&ps_hold_default_state>;
++
++	speaker_mi2s_state: speaker-mi2s-state {
++		pins = "gpio47", "gpio48", "gpio51", "gpio52";
++		function = "mi2s";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	ps_hold_default_state: ps-hold-default-state {
++		pins = "gpio108";
++		function = "ps_hold";
++	};
++
++	i2c1_default_state: i2c1-default-state {
++		pins = "gpio8", "gpio9";
++		function = "gsbi1";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	i2c4_default_state: i2c4-default-state {
++		pins = "gpio20", "gpio21";
++		function = "gsbi4";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	rear_camera_mclk_state: rear-camera-mclk-state {
++		pins = "gpio5";
++		function = "cam_mclk0";
++		drive-strength = <6>;
++		bias-disable;
++	};
++
++	i2c10_default_state: i2c10-default-state {
++		pins = "gpio73", "gpio74";
++		function = "gsbi10";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	i2c12_default_state: i2c12-default-state {
++		pins = "gpio44", "gpio45";
++		function = "gsbi12";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	slimbus_default_state: slimbus-default-state {
++		pins = "gpio60", "gpio61";
++		function = "slimbus1";
++		drive-strength = <6>;
++		bias-disable;
++	};
++
++	tabla_mclk_default_state: tabla-mclk-default-state {
++		pins = "gpio59";
++		function = "codec_spkr_i2s";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	riva_bt_pin_a: riva-bt-active-state {
++		pins = "gpio28", "gpio29";
++		function = "bt";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	riva_wlan_pin_a: riva-wlan-active-state {
++		pins = "gpio84", "gpio85", "gpio86", "gpio87", "gpio88";
++		function = "wlan";
++		drive-strength = <6>;
++		bias-pull-down;
++	};
++};
++
++/*
++ * PM8921 PMIC (DSDT PM01 IRQ = TLMM GPIO 104)
++ */
++&pm8921 {
++	interrupts-extended = <&msmgpio 104 IRQ_TYPE_LEVEL_LOW>;
++
++	pm8921_charger: charger@204 {
++		compatible = "qcom,pm8921-charger";
++		reg = <0x204>;
++		io-channels = <&pm8921_xoadc 0x00 0x01>,
++			      <&pm8921_xoadc 0x00 0x04>,
++			      <&pm8921_xoadc 0x00 0x0a>,
++			      <&pm8921_xoadc 0x00 0x08>,
++			      <&pm8921_xoadc 0x00 0x0b>;
++		io-channel-names = "vbat", "vph_pwr", "usb_vbus",
++				   "batt_therm", "die_temp";
++		/* Nokia BV-5XW 4.35V HV Li-ion (HW safe cap 4.34V / 1.475A) */
++		qcom,vdd-max-microvolt = <4240000>;
++		qcom,vbat-det-microvolt = <4140000>;
++		qcom,vin-min-microvolt = <4400000>;
++		qcom,ibat-max-microamp = <525000>;
++		qcom,iusb-max-microamp = <500000>;
++	};
++};
++
++&pm8921_xoadc {
++	xoadc-ref-supply = <&pm8921_l14>;
++};
++
++/*
++ * PM8921 Regulators via RPM — Exact voltages verified from ACPI PEP0 PMICVREGVOTE.
++ * Display rails (s8, l2, l23, lvs4) are marked boot-on + always-on so the UEFI
++ * AMOLED simple-framebuffer stays lit throughout Phase 2A bring-up!
++ */
++&rpm {
++	rpmcc: clock-controller {
++		compatible = "qcom,rpmcc-msm8960", "qcom,rpmcc";
++		#clock-cells = <1>;
++		clocks = <&pxo_board>, <&cxo_board>;
++		clock-names = "pxo", "cxo";
++	};
++
++	regulators {
++		compatible = "qcom,rpm-pm8921-regulators";
++		vin_lvs1_3_6-supply = <&pm8921_s4>;
++		vin_lvs2-supply = <&pm8921_s4>;
++		vin_lvs4_5_7-supply = <&pm8921_s4>;
++		vdd_ncp-supply = <&pm8921_l6>;
++		vdd_l1_l2_l12_l18-supply = <&pm8921_s4>;
++		vdd_l21_l23_l29-supply = <&pm8921_s8>;
++		vdd_l24-supply = <&pm8921_s1>;
++		vdd_l25-supply = <&pm8921_s1>;
++		vdd_l26-supply = <&pm8921_s7>;
++		vdd_l27-supply = <&pm8921_s7>;
++		vdd_l28-supply = <&pm8921_s7>;
++
++		pm8921_s1: s1 {
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1225000>;
++			regulator-max-microvolt = <1225000>;
++			qcom,switch-mode-frequency = <3200000>;
++			bias-pull-down;
++		};
++
++		pm8921_s2: s2 {
++			regulator-min-microvolt = <1300000>;
++			regulator-max-microvolt = <1300000>;
++			qcom,switch-mode-frequency = <1600000>;
++			bias-pull-down;
++		};
++
++		pm8921_s3: s3 { /* SoC VDDCX (DSDT SMPS3 = 1.05V..1.15V) */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1050000>;
++			regulator-max-microvolt = <1150000>;
++			qcom,switch-mode-frequency = <4800000>;
++			bias-pull-down;
++		};
++
++		pm8921_s4: s4 {
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			qcom,switch-mode-frequency = <1600000>;
++			bias-pull-down;
++			qcom,force-mode = <QCOM_RPM_FORCE_MODE_AUTO>;
++		};
++
++		pm8921_s7: s7 {
++			regulator-min-microvolt = <1150000>;
++			regulator-max-microvolt = <1150000>;
++			qcom,switch-mode-frequency = <3200000>;
++			bias-pull-down;
++		};
++
++		pm8921_s8: s8 { /* 2.20V AMOLED VCI / Display rail */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <2200000>;
++			regulator-max-microvolt = <2200000>;
++			qcom,switch-mode-frequency = <1600000>;
++			bias-pull-down;
++		};
++
++		pm8921_l1: l1 {
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1050000>;
++			regulator-max-microvolt = <1050000>;
++			bias-pull-down;
++		};
++
++		pm8921_l2: l2 { /* 1.20V DSI & CSI PHY */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			bias-pull-down;
++		};
++
++		pm8921_l3: l3 { /* 3.075V-3.3V USB HS PHY */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <3075000>;
++			regulator-max-microvolt = <3300000>;
++			bias-pull-down;
++		};
++
++		pm8921_l4: l4 { /* 1.80V USB HS PHY + RIVA */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			bias-pull-down;
++		};
++
++		pm8921_l5: l5 { /* 2.95V SDC1 eMMC VCC */
++			regulator-boot-on;
++			regulator-min-microvolt = <2950000>;
++			regulator-max-microvolt = <2950000>;
++			bias-pull-down;
++		};
++
++		pm8921_l6: l6 {
++			regulator-min-microvolt = <2950000>;
++			regulator-max-microvolt = <2950000>;
++			bias-pull-down;
++		};
++
++		pm8921_l7: l7 {
++			regulator-always-on;
++			regulator-min-microvolt = <1850000>;
++			regulator-max-microvolt = <2950000>;
++			bias-pull-down;
++		};
++
++		pm8921_l8: l8 { /* 2.80V Rear 41MP Galileo2 AVDD */
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
++			bias-pull-down;
++		};
++
++		pm8921_l9: l9 { /* 2.85V Synaptics S3400 Touch + all 5 IIO Sensors */
++			regulator-boot-on;
++			regulator-min-microvolt = <2850000>;
++			regulator-max-microvolt = <2850000>;
++			bias-pull-down;
++		};
++
++		pm8921_l10: l10 { /* 2.90V WCN3660 RF/PA */
++			regulator-min-microvolt = <2900000>;
++			regulator-max-microvolt = <2900000>;
++			bias-pull-down;
++		};
++
++		pm8921_l11: l11 { /* 2.80V Front SkypeHD Camera AVDD */
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
++			bias-pull-down;
++		};
++
++		pm8921_l14: l14 { /* 1.80V PM8921 XOADC / Thermistor Reference */
++			regulator-boot-on;
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			bias-pull-down;
++		};
++
++		pm8921_l18: l18 {
++			regulator-min-microvolt = <1300000>;
++			regulator-max-microvolt = <1300000>;
++			bias-pull-down;
++		};
++
++		pm8921_l23: l23 { /* 1.80V Display AMOLED VDD */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			bias-pull-down;
++		};
++
++		pm8921_l24: l24 { /* SoC VDDMX (DSDT LDO24 = 1.05V..1.15V) */
++			regulator-always-on;
++			regulator-boot-on;
++			regulator-min-microvolt = <1050000>;
++			regulator-max-microvolt = <1150000>;
++			bias-pull-down;
++		};
++
++		pm8921_l25: l25 { /* 1.225V WCD9310 */
++			regulator-always-on;
++			regulator-min-microvolt = <1225000>;
++			regulator-max-microvolt = <1225000>;
++			bias-pull-down;
++		};
++
++		pm8921_l26: l26 { /* QDSP6 core, two-step power-up */
++			regulator-min-microvolt = <743750>;
++			regulator-max-microvolt = <1050000>;
++		};
++
++		pm8921_lvs1: lvs1 {
++			bias-pull-down;
++		};
++
++		pm8921_lvs4: lvs4 { /* 1.80V Display / Touch / I2C3 switch */
++			regulator-always-on;
++			regulator-boot-on;
++			bias-pull-down;
++		};
++
++		pm8921_lvs5: lvs5 {
++			bias-pull-down;
++		};
++
++		pm8921_lvs6: lvs6 {
++			bias-pull-down;
++		};
++
++		pm8921_lvs7: lvs7 {
++			bias-pull-down;
++		};
++	};
++};
++
++/*
++ * Storage — SDC1 32 GB Samsung eMMC (arm,pl18x)
++ */
++&sdcc1 {
++	/* Narrow reg from 0x8000 -> 0x2000 so it doesn't overlap sdcc1bam@12402000 */
++	reg = <0x12400000 0x2000>;
++	vmmc-supply = <&pm8921_l5>;
++	vqmmc-supply = <&pm8921_s4>;
++	dmas = <&sdcc1bam 2>, <&sdcc1bam 1>;
++	dma-names = "tx", "rx";
++	non-removable;
++	status = "okay";
++};
++
++/*
++ * USB 2.0 HS OTG — Forced Peripheral Mode for Phase 2 USB Gadget ECM + ACM Shell!
++ */
++&usb_hs1_phy {
++	v3p3-supply = <&pm8921_l3>;
++	v1p8-supply = <&pm8921_l4>;
++	/* Exact RM-875 ULPI PHY tuning from DSDT UFN1 PHYC: 0x81=0x38, 0x82=0x14 */
++	qcom,init-seq = /bits/ 8 <0x01 0x38 0x02 0x14>;
++};
++
++&usb1 {
++	clocks = <&gcc USB_HS1_H_CLK>, <&gcc USB_HS1_XCVR_CLK>,
++		 <&rpmcc RPM_DAYTONA_FABRIC_CLK>;
++	clock-names = "iface", "core", "bus";
++	dr_mode = "peripheral";
++	status = "okay";
++};

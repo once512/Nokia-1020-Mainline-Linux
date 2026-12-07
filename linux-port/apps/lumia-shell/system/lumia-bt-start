@@ -1,0 +1,29 @@
+#!/bin/sh
+# Start D-Bus system bus, BlueZ bluetoothd, and BlueALSA A2DP audio source
+# for Nokia Lumia 1020 (WCN3660 hci0).
+set -u
+
+mkdir -p /run/dbus /var/lib/bluetooth /srv/media/music /srv/media/videos
+
+if [ ! -S /run/dbus/system_bus_socket ]; then
+    dbus-uuidgen --ensure 2>/dev/null || true
+    dbus-daemon --system --fork 2>/dev/null || true
+    sleep 0.3
+fi
+
+if [ -e /sys/class/bluetooth/hci0 ]; then
+    if ! pidof bluetoothd >/dev/null 2>&1; then
+        nohup /usr/lib/bluetooth/bluetoothd --experimental >/run/bluetoothd.log 2>&1 </dev/null &
+        sleep 1.0
+    fi
+
+    if ! pidof bluealsa >/dev/null 2>&1; then
+        # Note: -c sbc --loglevel=info is verified stable on Alpine v3.24 armv7 bluez-alsa 4.3.1
+        nohup /usr/bin/bluealsa -p a2dp-source -c sbc --loglevel=info >/run/bluealsa.log 2>&1 </dev/null &
+        sleep 0.6
+    fi
+
+    btmgmt -i hci0 power on >/dev/null 2>&1 || true
+    bluetoothctl system-alias "Nokia Lumia 1020" >/dev/null 2>&1 || true
+    bluetoothctl pairable on >/dev/null 2>&1 || true
+fi

@@ -1,0 +1,448 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 15/19] remoteproc: qcom_wcnss / wcnss_ctrl: Support MSM8960 RIVA power sequencing and legacy WLAN_CTRL
+
+Bring up Qualcomm MSM8960 RIVA (WCN3660 Wi-Fi/BT/FM) remoteproc and
+legacy WLAN_CTRL SMD channel on Nokia Lumia 1020:
+
+- qcom_wcnss.c: Support TrustZone PAS authentication + MSM8960 RIVA/Iris
+  power sequencing and bounded Iris probe polling.
+- wcnss_ctrl.c: Support the legacy MSM8960 "qcom,riva-wlan-ctrl" SMD
+  control channel used by Lumia WCN3660 firmware.
+
+Verified live with wlan0 (5 GHz WPA2) and hci0 (Bluetooth 4.0 A2DP).
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/remoteproc/qcom_wcnss.c b/drivers/remoteproc/qcom_wcnss.c
+index a7bb9da27..148f78b85 100644
+--- a/drivers/remoteproc/qcom_wcnss.c
++++ b/drivers/remoteproc/qcom_wcnss.c
+@@ -54,6 +54,10 @@
+ 
+ #define WCNSS_MAX_PDS			2
+ 
++static bool skip_iris_reset;
++module_param(skip_iris_reset, bool, 0644);
++MODULE_PARM_DESC(skip_iris_reset, "Skip WCNSS_PMU_IRIS_RESET pulse (match WP8.1 qcwcn8960.sys)");
++
+ struct wcnss_data {
+ 	size_t pmu_offset;
+ 	size_t spare_offset;
+@@ -71,6 +75,8 @@ struct qcom_wcnss {
+ 	void __iomem *spare_out;
+ 
+ 	bool use_48mhz_xo;
++	bool preload_power;
++	bool prepared;
+ 
+ 	int wdog_irq;
+ 	int fatal_irq;
+@@ -157,9 +163,13 @@ static int wcnss_load(struct rproc *rproc, const struct firmware *fw)
+ 	struct qcom_wcnss *wcnss = rproc->priv;
+ 	int ret;
+ 
++	dev_info(wcnss->dev, "WCNSS_TRACE: calling qcom_mdt_load phys=%pa size=%zx\n",
++		 &wcnss->mem_phys, wcnss->mem_size);
+ 	ret = qcom_mdt_load(wcnss->dev, fw, rproc->firmware, WCNSS_PAS_ID,
+ 			    wcnss->mem_region, wcnss->mem_phys,
+ 			    wcnss->mem_size, &wcnss->mem_reloc);
++	dev_info(wcnss->dev, "WCNSS_TRACE: qcom_mdt_load ret=%d reloc=%pa\n",
++		 ret, &wcnss->mem_reloc);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -181,7 +191,10 @@ static void wcnss_indicate_nv_download(struct qcom_wcnss *wcnss)
+ static void wcnss_configure_iris(struct qcom_wcnss *wcnss)
+ {
+ 	u32 val;
++	int loops;
+ 
++	dev_info(wcnss->dev, "WCNSS_TRACE: configure_iris entry pmu_cfg=%p (use_48mhz=%d)\n",
++		 wcnss->pmu_cfg, wcnss->use_48mhz_xo);
+ 	/* Clear PMU cfg register */
+ 	writel(0, wcnss->pmu_cfg);
+ 
+@@ -196,45 +209,55 @@ static void wcnss_configure_iris(struct qcom_wcnss *wcnss)
+ 		val |= WCNSS_PMU_XO_MODE_19p2 << 1;
+ 	writel(val, wcnss->pmu_cfg);
+ 
+-	/* Reset IRIS */
+-	val |= WCNSS_PMU_IRIS_RESET;
+-	writel(val, wcnss->pmu_cfg);
+-
+-	/* Wait for PMU.iris_reg_reset_sts */
+-	while (readl(wcnss->pmu_cfg) & WCNSS_PMU_IRIS_RESET_STS)
+-		cpu_relax();
+-
+-	/* Clear IRIS reset */
+-	val &= ~WCNSS_PMU_IRIS_RESET;
+-	writel(val, wcnss->pmu_cfg);
++	if (!skip_iris_reset) {
++		/* Reset IRIS */
++		val |= WCNSS_PMU_IRIS_RESET;
++		writel(val, wcnss->pmu_cfg);
++
++		/* Wait for PMU.iris_reg_reset_sts */
++		loops = 10000;
++		while ((readl(wcnss->pmu_cfg) & WCNSS_PMU_IRIS_RESET_STS) && --loops)
++			udelay(10);
++		if (!loops)
++			dev_err(wcnss->dev, "WCNSS_TRACE: timeout waiting IRIS_RESET_STS (pmu=%08x)\n",
++				readl(wcnss->pmu_cfg));
++
++		/* Clear IRIS reset */
++		val &= ~WCNSS_PMU_IRIS_RESET;
++		writel(val, wcnss->pmu_cfg);
++	}
+ 
+ 	/* Start IRIS XO configuration */
+ 	val |= WCNSS_PMU_IRIS_XO_CFG;
+ 	writel(val, wcnss->pmu_cfg);
+ 
+ 	/* Wait for XO configuration to finish */
+-	while (readl(wcnss->pmu_cfg) & WCNSS_PMU_IRIS_XO_CFG_STS)
+-		cpu_relax();
++	loops = 10000;
++	while ((readl(wcnss->pmu_cfg) & WCNSS_PMU_IRIS_XO_CFG_STS) && --loops)
++		udelay(10);
++	if (!loops)
++		dev_err(wcnss->dev, "WCNSS_TRACE: timeout waiting IRIS_XO_CFG_STS (pmu=%08x)\n",
++			readl(wcnss->pmu_cfg));
+ 
+ 	/* Stop IRIS XO configuration */
+ 	val &= ~WCNSS_PMU_GC_BUS_MUX_SEL_TOP;
+ 	val &= ~WCNSS_PMU_IRIS_XO_CFG;
+ 	writel(val, wcnss->pmu_cfg);
+ 
++	dev_info(wcnss->dev, "WCNSS_TRACE: configure_iris done (pmu=%08x)\n",
++		 readl(wcnss->pmu_cfg));
++
+ 	/* Add some delay for XO to settle */
+ 	msleep(20);
+ }
+ 
+-static int wcnss_start(struct rproc *rproc)
++static int wcnss_power_on(struct qcom_wcnss *wcnss)
+ {
+-	struct qcom_wcnss *wcnss = rproc->priv;
+ 	int ret, i;
+ 
+-	mutex_lock(&wcnss->iris_lock);
+ 	if (!wcnss->iris) {
+ 		dev_err(wcnss->dev, "no iris registered\n");
+-		ret = -EINVAL;
+-		goto release_iris_lock;
++		return -EINVAL;
+ 	}
+ 
+ 	for (i = 0; i < wcnss->num_pds; i++) {
+@@ -242,51 +265,152 @@ static int wcnss_start(struct rproc *rproc)
+ 		ret = pm_runtime_get_sync(wcnss->pds[i]);
+ 		if (ret < 0) {
+ 			pm_runtime_put_noidle(wcnss->pds[i]);
++			dev_pm_genpd_set_performance_state(wcnss->pds[i], 0);
+ 			goto disable_pds;
+ 		}
+ 	}
+ 
++	dev_info(wcnss->dev, "WCNSS_TRACE: enabling %zu riva vregs\n", wcnss->num_vregs);
+ 	ret = regulator_bulk_enable(wcnss->num_vregs, wcnss->vregs);
+ 	if (ret)
+ 		goto disable_pds;
+ 
++	dev_info(wcnss->dev, "WCNSS_TRACE: enabling iris\n");
+ 	ret = qcom_iris_enable(wcnss->iris);
+ 	if (ret)
+ 		goto disable_regulators;
+ 
++	dev_info(wcnss->dev, "WCNSS_TRACE: indicate_nv_download\n");
+ 	wcnss_indicate_nv_download(wcnss);
+ 	wcnss_configure_iris(wcnss);
+ 
++	return 0;
++
++disable_regulators:
++	regulator_bulk_disable(wcnss->num_vregs, wcnss->vregs);
++disable_pds:
++	for (i--; i >= 0; i--) {
++		pm_runtime_put(wcnss->pds[i]);
++		dev_pm_genpd_set_performance_state(wcnss->pds[i], 0);
++	}
++
++	return ret;
++}
++
++static void wcnss_power_off(struct qcom_wcnss *wcnss)
++{
++	int i;
++
++	qcom_iris_disable(wcnss->iris);
++	regulator_bulk_disable(wcnss->num_vregs, wcnss->vregs);
++	for (i = wcnss->num_pds; i-- > 0;) {
++		pm_runtime_put(wcnss->pds[i]);
++		dev_pm_genpd_set_performance_state(wcnss->pds[i], 0);
++	}
++}
++
++static int wcnss_prepare(struct rproc *rproc)
++{
++	struct qcom_wcnss *wcnss = rproc->priv;
++	int ret;
++
++	if (!wcnss->preload_power)
++		return 0;
++
++	mutex_lock(&wcnss->iris_lock);
++	if (wcnss->prepared) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++
++	ret = wcnss_power_on(wcnss);
++	if (!ret) {
++		wcnss->prepared = true;
++		dev_info(wcnss->dev, "WCNSS_TRACE: RIVA power prepared before firmware load\n");
++	}
++
++unlock:
++	mutex_unlock(&wcnss->iris_lock);
++	return ret;
++}
++
++static int wcnss_unprepare(struct rproc *rproc)
++{
++	struct qcom_wcnss *wcnss = rproc->priv;
++
++	if (!wcnss->preload_power)
++		return 0;
++
++	mutex_lock(&wcnss->iris_lock);
++	if (wcnss->prepared) {
++		wcnss_power_off(wcnss);
++		wcnss->prepared = false;
++	}
++	mutex_unlock(&wcnss->iris_lock);
++
++	return 0;
++}
++
++static int wcnss_start(struct rproc *rproc)
++{
++	struct qcom_wcnss *wcnss = rproc->priv;
++	int ret;
++
++	mutex_lock(&wcnss->iris_lock);
++	if (wcnss->preload_power) {
++		if (!wcnss->prepared) {
++			ret = -EINVAL;
++			goto release_iris_lock;
++		}
++	} else {
++		ret = wcnss_power_on(wcnss);
++		if (ret)
++			goto release_iris_lock;
++	}
++
++	dev_info(wcnss->dev, "WCNSS_TRACE: calling qcom_scm_pas_auth_and_reset(%d)\n", WCNSS_PAS_ID);
+ 	ret = qcom_scm_pas_auth_and_reset(WCNSS_PAS_ID);
++	dev_info(wcnss->dev, "WCNSS_TRACE: qcom_scm_pas_auth_and_reset ret=%d\n", ret);
+ 	if (ret) {
+ 		dev_err(wcnss->dev,
+ 			"failed to authenticate image and release reset\n");
+-		goto disable_iris;
++		goto release_power;
+ 	}
+ 
+-	ret = wait_for_completion_timeout(&wcnss->start_done,
+-					  msecs_to_jiffies(5000));
+-	if (wcnss->ready_irq > 0 && ret == 0) {
+-		/* We have a ready_irq, but it didn't fire in time. */
+-		dev_err(wcnss->dev, "start timed out\n");
+-		qcom_scm_pas_shutdown(WCNSS_PAS_ID);
+-		ret = -ETIMEDOUT;
+-		goto disable_iris;
++	if (wcnss->ready_irq > 0) {
++		ret = wait_for_completion_timeout(&wcnss->start_done,
++						  msecs_to_jiffies(5000));
++		if (ret == 0) {
++			dev_err(wcnss->dev, "start timed out\n");
++			qcom_scm_pas_shutdown(WCNSS_PAS_ID);
++			ret = -ETIMEDOUT;
++			goto release_power;
++		}
++	} else {
++		void __iomem *tz_xpu = ioremap(0x2a03d100, 0x10);
++		int step;
++
++		for (step = 1; step <= 10; step++) {
++			msleep(50);
++			dev_info(wcnss->dev,
++				 "WCNSS_TRACE: post-reset t=%dms pmu=%08x spare=%08x xpu=%u\n",
++				 step * 50,
++				 readl(wcnss->pmu_cfg),
++				 readl(wcnss->spare_out),
++				 tz_xpu ? readl(tz_xpu) : 0);
++		}
++		if (tz_xpu)
++			iounmap(tz_xpu);
+ 	}
+ 
+ 	ret = 0;
+ 
+-disable_iris:
+-	qcom_iris_disable(wcnss->iris);
+-disable_regulators:
+-	regulator_bulk_disable(wcnss->num_vregs, wcnss->vregs);
+-disable_pds:
+-	for (i--; i >= 0; i--) {
+-		pm_runtime_put(wcnss->pds[i]);
+-		dev_pm_genpd_set_performance_state(wcnss->pds[i], 0);
+-	}
++release_power:
++	if (!wcnss->preload_power)
++		wcnss_power_off(wcnss);
+ release_iris_lock:
+ 	mutex_unlock(&wcnss->iris_lock);
++	dev_info(wcnss->dev, "WCNSS_TRACE: wcnss_start returning %d\n", ret);
+ 
+ 	return ret;
+ }
+@@ -331,6 +455,8 @@ static void *wcnss_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_io
+ }
+ 
+ static const struct rproc_ops wcnss_ops = {
++	.prepare = wcnss_prepare,
++	.unprepare = wcnss_unprepare,
+ 	.start = wcnss_start,
+ 	.stop = wcnss_stop,
+ 	.da_to_va = wcnss_da_to_va,
+@@ -566,6 +692,8 @@ static int wcnss_probe(struct platform_device *pdev)
+ 	wcnss = rproc->priv;
+ 	wcnss->dev = &pdev->dev;
+ 	wcnss->rproc = rproc;
++	wcnss->preload_power = of_device_is_compatible(pdev->dev.of_node,
++						       "qcom,riva-pil");
+ 	platform_set_drvdata(pdev, wcnss);
+ 
+ 	init_completion(&wcnss->start_done);
+@@ -662,9 +790,8 @@ static void wcnss_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_wcnss *wcnss = platform_get_drvdata(pdev);
+ 
+-	qcom_iris_remove(wcnss->iris);
+-
+ 	rproc_del(wcnss->rproc);
++	qcom_iris_remove(wcnss->iris);
+ 
+ 	qcom_remove_sysmon_subdev(wcnss->sysmon);
+ 	qcom_remove_smd_subdev(wcnss->rproc, &wcnss->smd_subdev);
+diff --git a/drivers/soc/qcom/wcnss_ctrl.c b/drivers/soc/qcom/wcnss_ctrl.c
+index 62b424e90..533bda922 100644
+--- a/drivers/soc/qcom/wcnss_ctrl.c
++++ b/drivers/soc/qcom/wcnss_ctrl.c
+@@ -34,6 +34,7 @@
+  */
+ struct wcnss_ctrl {
+ 	struct device *dev;
++	struct rpmsg_device *rpdev;
+ 	struct rpmsg_endpoint *channel;
+ 
+ 	struct completion ack;
+@@ -279,12 +280,14 @@ struct rpmsg_endpoint *qcom_wcnss_open_channel(void *wcnss, const char *name, rp
+ {
+ 	struct rpmsg_channel_info chinfo;
+ 	struct wcnss_ctrl *_wcnss = wcnss;
++	struct rpmsg_endpoint *ept;
+ 
+ 	strscpy(chinfo.name, name, sizeof(chinfo.name));
+ 	chinfo.src = RPMSG_ADDR_ANY;
+ 	chinfo.dst = RPMSG_ADDR_ANY;
+ 
+-	return rpmsg_create_ept(_wcnss->channel->rpdev, cb, priv, chinfo);
++	ept = rpmsg_create_ept(_wcnss->rpdev, cb, priv, chinfo);
++	return ept ? ept : ERR_PTR(-ENODEV);
+ }
+ EXPORT_SYMBOL_GPL(qcom_wcnss_open_channel);
+ 
+@@ -312,6 +315,19 @@ static void wcnss_async_probe(struct work_struct *work)
+ 	of_platform_populate(wcnss->dev->of_node, NULL, NULL, wcnss->dev);
+ }
+ 
++static void wcnss_legacy_probe(struct work_struct *work)
++{
++	struct wcnss_ctrl *wcnss = container_of(work, struct wcnss_ctrl, probe_work);
++	int ret;
++
++	dev_info(wcnss->dev, "legacy RIVA WLAN_CTRL channel opened, populating children\n");
++	ret = of_platform_populate(wcnss->dev->of_node, NULL, NULL, wcnss->dev);
++	if (ret) {
++		of_platform_depopulate(wcnss->dev);
++		dev_err(wcnss->dev, "failed to populate WLAN/BT devices: %d\n", ret);
++	}
++}
++
+ static int wcnss_ctrl_probe(struct rpmsg_device *rpdev)
+ {
+ 	struct wcnss_ctrl *wcnss;
+@@ -321,11 +337,15 @@ static int wcnss_ctrl_probe(struct rpmsg_device *rpdev)
+ 		return -ENOMEM;
+ 
+ 	wcnss->dev = &rpdev->dev;
++	wcnss->rpdev = rpdev;
+ 	wcnss->channel = rpdev->ept;
+ 
+ 	init_completion(&wcnss->ack);
+ 	init_completion(&wcnss->cbc);
+-	INIT_WORK(&wcnss->probe_work, wcnss_async_probe);
++	if (of_device_is_compatible(rpdev->dev.of_node, "qcom,riva-wlan-ctrl"))
++		INIT_WORK(&wcnss->probe_work, wcnss_legacy_probe);
++	else
++		INIT_WORK(&wcnss->probe_work, wcnss_async_probe);
+ 
+ 	dev_set_drvdata(&rpdev->dev, wcnss);
+ 
+@@ -358,7 +378,43 @@ static struct rpmsg_driver wcnss_ctrl_driver = {
+ 	},
+ };
+ 
+-module_rpmsg_driver(wcnss_ctrl_driver);
++static const struct of_device_id wcnss_legacy_of_match[] = {
++	{ .compatible = "qcom,riva-wlan-ctrl" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, wcnss_legacy_of_match);
++
++static struct rpmsg_driver wcnss_legacy_driver = {
++	.probe = wcnss_ctrl_probe,
++	.remove = wcnss_ctrl_remove,
++	.drv = {
++		.name = "qcom_wcnss_legacy",
++		.of_match_table = wcnss_legacy_of_match,
++	},
++};
++
++static int __init wcnss_ctrl_init(void)
++{
++	int ret;
++
++	ret = register_rpmsg_driver(&wcnss_ctrl_driver);
++	if (ret)
++		return ret;
++
++	ret = register_rpmsg_driver(&wcnss_legacy_driver);
++	if (ret)
++		unregister_rpmsg_driver(&wcnss_ctrl_driver);
++
++	return ret;
++}
++module_init(wcnss_ctrl_init);
++
++static void __exit wcnss_ctrl_exit(void)
++{
++	unregister_rpmsg_driver(&wcnss_legacy_driver);
++	unregister_rpmsg_driver(&wcnss_ctrl_driver);
++}
++module_exit(wcnss_ctrl_exit);
+ 
+ MODULE_DESCRIPTION("Qualcomm WCNSS control driver");
+ MODULE_LICENSE("GPL v2");

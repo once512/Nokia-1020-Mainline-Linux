@@ -1,0 +1,1405 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 18/19] remoteproc/ASoC: qcom: Add MSM8960 ADSP loader and legacy QDSP6 v1 APR/AFE/ADM/ASM audio
+
+Enable full MSM8960 QDSP6 ADSP audio playback and capture on Nokia
+Lumia 1020 (WCD9310 DMIC0 capture + PRI_MI2S_RX to NXP TFA9887 speaker):
+
+- drivers/remoteproc/qcom_msm8960_adsp.c: MSM8960 QDSP6 ADSP remoteproc
+  loader with dual-segment memory mapping (qcadsp8960.mbn).
+- drivers/soc/qcom/apr.c: Bidirectional APR service ID remapping for
+  Lumia WP8.1 ADSP firmware.
+- sound/soc/qcom/qdsp6/{q6afe,q6afe-dai,q6adm,q6asm}.c: Support legacy
+  MSM8960 QDSP6 v1 opcodes (AFE 0x100d3/0x100ca/0x100cb, ADM 0x10319/
+  0x1031a, ASM 0x10c45/0x10d8c/0x10c46).
+
+Verified live on Nokia Lumia 1020: 48 kHz speaker playback + DMIC0
+capture closed-loop acoustic test (+56-63 dB peak SNR).
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/remoteproc/Kconfig b/drivers/remoteproc/Kconfig
+index 955e4e384..09b722530 100644
+--- a/drivers/remoteproc/Kconfig
++++ b/drivers/remoteproc/Kconfig
+@@ -270,6 +270,19 @@ config QCOM_SYSMON
+ 	  Say y here if your system runs firmware on any other subsystems, e.g.
+ 	  modem or DSP.
+ 
++config QCOM_MSM8960_ADSP
++	tristate "Qualcomm MSM8960 Lumia audio DSP"
++	depends on ARCH_QCOM && OF
++	depends on RPMSG_QCOM_SMD || RPMSG_QCOM_SMD=n
++	depends on RPMSG_QCOM_GLINK || RPMSG_QCOM_GLINK=n
++	depends on QCOM_SYSMON || QCOM_SYSMON=n
++	select QCOM_MDT_LOADER
++	select QCOM_RPROC_COMMON
++	select QCOM_SCM
++	help
++	  Load the signed audio DSP firmware on the Nokia Lumia 1020.
++	  The processor can be started explicitly through remoteproc sysfs.
++
+ config QCOM_WCNSS_PIL
+ 	tristate "Qualcomm WCNSS Peripheral Image Loader"
+ 	depends on OF && ARCH_QCOM
+diff --git a/drivers/remoteproc/Makefile b/drivers/remoteproc/Makefile
+index 5ff4e2fee..7b6cec6a0 100644
+--- a/drivers/remoteproc/Makefile
++++ b/drivers/remoteproc/Makefile
+@@ -29,6 +29,7 @@ obj-$(CONFIG_QCOM_Q6V5_MSS)		+= qcom_q6v5_mss.o
+ obj-$(CONFIG_QCOM_Q6V5_PAS)		+= qcom_q6v5_pas.o
+ obj-$(CONFIG_QCOM_Q6V5_WCSS)		+= qcom_q6v5_wcss.o
+ obj-$(CONFIG_QCOM_SYSMON)		+= qcom_sysmon.o
++obj-$(CONFIG_QCOM_MSM8960_ADSP)		+= qcom_msm8960_adsp.o
+ obj-$(CONFIG_QCOM_WCNSS_PIL)		+= qcom_wcnss_pil.o
+ qcom_wcnss_pil-y			+= qcom_wcnss.o
+ qcom_wcnss_pil-y			+= qcom_wcnss_iris.o
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+index a956c407c..e5913be32 100644
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -44,6 +44,21 @@ struct apr_rx_buf {
+ 	uint8_t buf[] __counted_by(len);
+ };
+ 
++static u8 apr_lumia_source_service(u8 service)
++{
++	/* Windows Phone uses different service numbers on the AP side. */
++	switch (service) {
++	case APR_SVC_AFE:
++		return 3;
++	case APR_SVC_ASM:
++		return 4;
++	case APR_SVC_ADM:
++		return 5;
++	default:
++		return service;
++	}
++}
++
+ /**
+  * apr_send_pkt() - Send a apr message from apr device
+  *
+@@ -66,6 +81,10 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
+ 	hdr->src_svc = adev->svc.id;
+ 	hdr->dest_domain = adev->domain_id;
+ 	hdr->dest_svc = adev->svc.id;
++	if (hdr->dest_domain == APR_DOMAIN_ADSP && of_machine_is_compatible("nokia,eos"))
++		hdr->src_svc = apr_lumia_source_service(hdr->dest_svc);
++	dev_dbg(apr->dev, "APR TX %#x %u:%u -> %u:%u token %#x\n", hdr->opcode,
++		hdr->src_domain, hdr->src_svc, hdr->dest_domain, hdr->dest_svc, hdr->token);
+ 
+ 	ret = rpmsg_trysend(apr->ch, pkt, hdr->pkt_size);
+ 	spin_unlock_irqrestore(&adev->svc.lock, flags);
+@@ -230,6 +249,11 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
+ 	}
+ 
+ 	svc_id = hdr->dest_svc;
++	if (hdr->src_domain == APR_DOMAIN_ADSP && of_machine_is_compatible("nokia,eos") &&
++	    hdr->dest_svc == apr_lumia_source_service(hdr->src_svc))
++		svc_id = hdr->src_svc;
++	dev_dbg(apr->dev, "APR RX %#x %u:%u -> %u:%u token %#x\n", hdr->opcode,
++		hdr->src_domain, hdr->src_svc, hdr->dest_domain, hdr->dest_svc, hdr->token);
+ 	spin_lock_irqsave(&apr->svcs_lock, flags);
+ 	svc = idr_find(&apr->svcs_idr, svc_id);
+ 	if (svc && svc->dev->driver) {
+diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
+index 1530e98df..0cb10f5fb 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.c
++++ b/sound/soc/qcom/qdsp6/q6adm.c
+@@ -25,6 +25,10 @@
+ #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
+ #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
+ #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
++#define ADM_LEGACY_DEVICE_OPEN		0x00010319
++#define ADM_LEGACY_RSP_DEVICE_OPEN	0x0001031a
++#define ADM_LEGACY_DEVICE_CLOSE		0x00010305
++#define ADM_LEGACY_MATRIX_MAP		0x00010301
+ 
+ #define TIMEOUT_MS 1000
+ #define RESET_COPP_ID 99
+@@ -155,6 +159,8 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+ 		switch (result->opcode) {
+ 		case ADM_CMD_DEVICE_OPEN_V5:
+ 		case ADM_CMD_DEVICE_CLOSE_V5:
++		case ADM_LEGACY_DEVICE_OPEN:
++		case ADM_LEGACY_DEVICE_CLOSE:
+ 			copp = q6adm_find_copp(adm, port_idx, copp_idx);
+ 			if (!copp)
+ 				return 0;
+@@ -164,6 +170,7 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+ 			kref_put(&copp->refcount, q6adm_free_copp);
+ 			break;
+ 		case ADM_CMD_MATRIX_MAP_ROUTINGS_V5:
++		case ADM_LEGACY_MATRIX_MAP:
+ 			adm->result = *result;
+ 			wake_up(&adm->matrix_map_wait);
+ 			break;
+@@ -175,6 +182,7 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+ 		}
+ 		return 0;
+ 	}
++	case ADM_LEGACY_RSP_DEVICE_OPEN:
+ 	case ADM_CMDRSP_DEVICE_OPEN_V5: {
+ 		struct adm_cmd_rsp_device_open_v5 {
+ 			u32 status;
+@@ -182,20 +190,18 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+ 			u16 reserved;
+ 		} __packed *open = data->payload;
+ 
++		if (data->payload_size < sizeof(*open))
++			return -EINVAL;
+ 		copp = q6adm_find_copp(adm, port_idx, copp_idx);
+ 		if (!copp)
+ 			return 0;
+ 
+-		if (open->copp_id == INVALID_COPP_ID) {
+-			dev_err(&adev->dev, "Invalid coppid rxed %d\n",
+-				open->copp_id);
++		copp->result.status = open->status;
++		if (open->copp_id == INVALID_COPP_ID)
+ 			copp->result.status = ADSP_EBADPARAM;
+-			wake_up(&copp->wait);
+-			kref_put(&copp->refcount, q6adm_free_copp);
+-			break;
+-		}
++		if (!copp->result.status)
++			copp->id = open->copp_id;
+ 		copp->result.opcode = hdr->opcode;
+-		copp->id = open->copp_id;
+ 		wake_up(&copp->wait);
+ 		kref_put(&copp->refcount, q6adm_free_copp);
+ 	}
+@@ -288,7 +294,8 @@ static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp,
+ 	close.hdr.src_port = port_id;
+ 	close.hdr.dest_port = copp->id;
+ 	close.hdr.token = port_id << 16 | copp_idx;
+-	close.hdr.opcode = ADM_CMD_DEVICE_CLOSE_V5;
++	close.hdr.opcode = of_machine_is_compatible("nokia,eos") ?
++			   ADM_LEGACY_DEVICE_CLOSE : ADM_CMD_DEVICE_CLOSE_V5;
+ 
+ 	return q6adm_apr_send_copp_pkt(adm, copp, &close, 0);
+ }
+@@ -323,6 +330,7 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
+ 			     int channel_mode, int bit_width, int rate)
+ {
+ 	struct q6adm_cmd_device_open_v5 *open;
++	bool legacy = of_machine_is_compatible("nokia,eos");
+ 	int afe_port = q6afe_get_port_id(port_id);
+ 	struct apr_pkt *pkt;
+ 	void *p;
+@@ -342,10 +350,12 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
+ 	pkt->hdr.src_port = afe_port;
+ 	pkt->hdr.dest_port = afe_port;
+ 	pkt->hdr.token = port_id << 16 | copp->copp_idx;
+-	pkt->hdr.opcode = ADM_CMD_DEVICE_OPEN_V5;
++	pkt->hdr.opcode = legacy ? ADM_LEGACY_DEVICE_OPEN : ADM_CMD_DEVICE_OPEN_V5;
+ 	open->flags = ADM_LEGACY_DEVICE_SESSION;
+ 	open->mode_of_operation = path;
+ 	open->endpoint_id_1 = afe_port;
++	if (legacy)
++		open->endpoint_id_2 = U16_MAX;
+ 	open->topology_id = topology;
+ 	open->dev_num_channel = channel_mode & 0x00FF;
+ 	open->bit_width = bit_width;
+@@ -357,7 +367,7 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
+ 		goto err;
+ 
+ 	ret = q6adm_apr_send_copp_pkt(adm, copp, pkt,
+-				      ADM_CMDRSP_DEVICE_OPEN_V5);
++				      legacy ? ADM_LEGACY_RSP_DEVICE_OPEN : ADM_CMDRSP_DEVICE_OPEN_V5);
+ 
+ err:
+ 	kfree(pkt);
+@@ -486,7 +496,8 @@ int q6adm_matrix_map(struct device *dev, int path,
+ 					   APR_PKT_VER);
+ 	pkt->hdr.pkt_size = pkt_size;
+ 	pkt->hdr.token = 0;
+-	pkt->hdr.opcode = ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
++	pkt->hdr.opcode = of_machine_is_compatible("nokia,eos") ?
++			  ADM_LEGACY_MATRIX_MAP : ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
+ 	route->num_sessions = 1;
+ 
+ 	switch (path) {
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+index 7d9628cda..ccf2385ab 100644
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -7,8 +7,10 @@
+ #include <linux/init.h>
+ #include <linux/module.h>
+ #include <linux/device.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/slimbus.h>
+ #include <sound/pcm.h>
+ #include <sound/soc.h>
+ #include <sound/pcm_params.h>
+@@ -351,10 +353,55 @@ static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
+ 
+ }
+ 
++#if IS_REACHABLE(CONFIG_SLIMBUS)
++static int q6afe_match_slim_interface(struct device *dev, void *data)
++{
++	const struct slim_eaddr *address = data;
++	const struct slim_eaddr *candidate = &to_slim_device(dev)->e_addr;
++
++	return dev->bus == &slimbus_bus && candidate->manf_id == address->manf_id &&
++	       candidate->prod_code == address->prod_code &&
++	       candidate->instance == address->instance && !candidate->dev_index;
++}
++
++static int q6afe_eos_slim_addrs(struct snd_pcm_substream *substream,
++			       struct q6afe_slim_cfg *cfg)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct device *codec = snd_soc_rtd_to_codec(rtd, 0)->component->dev;
++	struct device *interface;
++	struct slim_device *pgd;
++	int ret;
++
++	if (codec->bus != &slimbus_bus)
++		return -ENODEV;
++	pgd = to_slim_device(codec);
++	interface = device_find_child(codec->parent, &pgd->e_addr, q6afe_match_slim_interface);
++	if (!interface)
++		return -ENODEV;
++	ret = slim_get_logical_addr(pgd);
++	if (!ret)
++		ret = slim_get_logical_addr(to_slim_device(interface));
++	if (!ret) {
++		cfg->codec_addr = pgd->laddr;
++		cfg->codec_interface_addr = to_slim_device(interface)->laddr;
++	}
++	put_device(interface);
++	return ret;
++}
++#else
++static int q6afe_eos_slim_addrs(struct snd_pcm_substream *substream,
++			       struct q6afe_slim_cfg *cfg)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 		struct snd_soc_dai *dai)
+ {
+ 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
++	struct q6afe_slim_cfg *slim = &dai_data->port_config[dai->id].slim;
+ 	int rc;
+ 
+ 	if (dai_data->is_port_started[dai->id]) {
+@@ -373,8 +420,12 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 					&dai_data->port_config[dai->id].hdmi);
+ 		break;
+ 	case SLIMBUS_0_RX ... SLIMBUS_6_TX:
+-		q6afe_slim_port_prepare(dai_data->port[dai->id],
+-					&dai_data->port_config[dai->id].slim);
++		if (of_machine_is_compatible("nokia,eos")) {
++			rc = q6afe_eos_slim_addrs(substream, slim);
++			if (rc)
++				return rc;
++		}
++		q6afe_slim_port_prepare(dai_data->port[dai->id], slim);
+ 		break;
+ 	case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
+ 	case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index ef7557be5..02d4312b5 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -25,6 +25,10 @@
+ #include "q6afe.h"
+ 
+ /* AFE CMDs */
++#define AFE_LEGACY_PORT_START		0x000100ca
++#define AFE_LEGACY_PORT_STOP		0x000100cb
++#define AFE_LEGACY_PORT_CONFIG		0x000100d3
++#define AFE_LEGACY_MI2S_RX		6
+ #define AFE_PORT_CMD_DEVICE_START	0x000100E5
+ #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
+ #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
+@@ -360,6 +364,7 @@
+ #define AFE_API_VERSION_CODEC_DMA_CONFIG	1
+ 
+ #define TIMEOUT_MS 1000
++#define EOS_PORT_START_TIMEOUT_MS 3000
+ #define AFE_CMD_RESP_AVAIL	0
+ #define AFE_CMD_RESP_NONE	1
+ #define AFE_CLK_TOKEN		1024
+@@ -373,6 +378,7 @@ struct q6afe {
+ 	wait_queue_head_t wait;
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
++	bool eos_legacy;
+ };
+ 
+ struct afe_port_cmd_device_start {
+@@ -547,6 +553,8 @@ struct q6afe_port {
+ 	int token;
+ 	int id;
+ 	int cfg_type;
++	u8 codec_addr;
++	u8 codec_interface_addr;
+ 	struct q6afe *afe;
+ 	struct kref refcount;
+ 	struct list_head node;
+@@ -886,6 +894,9 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+ 				res->opcode, res->status);
+ 		}
+ 		switch (res->opcode) {
++		case AFE_LEGACY_PORT_CONFIG:
++		case AFE_LEGACY_PORT_START:
++		case AFE_LEGACY_PORT_STOP:
+ 		case AFE_PORT_CMD_SET_PARAM_V2:
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+ 		case AFE_PORT_CMD_DEVICE_START:
+@@ -930,6 +941,8 @@ int q6afe_get_port_id(int index)
+ 	if (index < 0 || index >= AFE_PORT_MAX)
+ 		return -EINVAL;
+ 
++	if (index == PRIMARY_MI2S_RX && of_machine_is_compatible("nokia,eos"))
++		return AFE_LEGACY_MI2S_RX;
+ 	return port_maps[index].port_id;
+ }
+ EXPORT_SYMBOL_GPL(q6afe_get_port_id);
+@@ -939,6 +952,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ {
+ 	wait_queue_head_t *wait;
+ 	struct aprv2_ibasic_rsp_result_t *result;
++	unsigned int timeout_ms = TIMEOUT_MS;
+ 	int ret;
+ 
+ 	mutex_lock(&afe->lock);
+@@ -960,8 +974,10 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 		goto err;
+ 	}
+ 
++	if (pkt->hdr.opcode == AFE_LEGACY_PORT_START)
++		timeout_ms = EOS_PORT_START_TIMEOUT_MS;
+ 	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
+-				 msecs_to_jiffies(TIMEOUT_MS));
++				 msecs_to_jiffies(timeout_ms));
+ 	if (!ret) {
+ 		ret = -ETIMEDOUT;
+ 	} else if (result->status > 0) {
+@@ -978,6 +994,110 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 	return ret;
+ }
+ 
++static int q6afe_eos_port_start(struct q6afe_port *port, u32 sample_rate)
++{
++	struct {
++		struct apr_hdr hdr;
++		u16 port_id;
++		u16 gain;
++		u32 sample_rate;
++	} __packed start = {
++		.hdr = {
++			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
++			.pkt_size = sizeof(start),
++			.token = port->token,
++			.opcode = AFE_LEGACY_PORT_START,
++		},
++		.port_id = port->id,
++		.gain = 0x2000,
++		.sample_rate = sample_rate,
++	};
++
++	return afe_apr_send_pkt(port->afe, (struct apr_pkt *)&start, port, start.hdr.opcode);
++}
++
++/* The MSM8960 Lumia firmware uses the original AFE SLIMbus packet layout. */
++static int q6afe_eos_slim_start(struct q6afe_port *port)
++{
++	const struct afe_param_id_slimbus_cfg *cfg = &port->port_cfg.slim_cfg;
++	struct {
++		struct apr_hdr hdr;
++		u16 port_id;
++		u16 device_id;
++		u16 codec_addr;
++		u16 codec_interface_addr;
++		u16 bit_width;
++		u16 data_format;
++		u16 channels;
++		u16 port_mapping[8];
++		u16 reserved;
++	} __packed config = {
++		.hdr = {
++			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
++			.pkt_size = sizeof(config),
++			.token = port->token,
++			.opcode = AFE_LEGACY_PORT_CONFIG,
++		},
++		.port_id = port->id,
++		.codec_addr = port->codec_addr,
++		.codec_interface_addr = port->codec_interface_addr,
++		.bit_width = cfg->bit_width,
++		.data_format = cfg->data_format,
++		.channels = cfg->num_channels,
++		.port_mapping = { 1 }, /* Windows numbers codec TX ports from 1. */
++	};
++	int ret;
++
++	if (port->id != AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_TX ||
++	    cfg->num_channels != 1 || cfg->shared_ch_mapping[0] != 128)
++		return -EINVAL;
++
++	ret = afe_apr_send_pkt(port->afe, (struct apr_pkt *)&config,
++			       port, config.hdr.opcode);
++	if (ret)
++		return dev_err_probe(port->afe->dev, ret, "legacy AFE SLIMbus configuration failed\n");
++	ret = q6afe_eos_port_start(port, cfg->sample_rate);
++	if (ret)
++		return dev_err_probe(port->afe->dev, ret, "legacy AFE SLIMbus start failed\n");
++	return 0;
++}
++
++static int q6afe_eos_mi2s_start(struct q6afe_port *port)
++{
++	const struct afe_param_id_i2s_cfg *cfg = &port->port_cfg.i2s_cfg;
++	struct {
++		struct apr_hdr hdr;
++		u16 port_id;
++		u16 bit_width;
++		u16 line;
++		u16 channel_mode;
++		u16 ws_src;
++		u16 reserved[11];
++	} __packed config = {
++		.hdr = {
++			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
++			.pkt_size = sizeof(config),
++			.token = port->token,
++			.opcode = AFE_LEGACY_PORT_CONFIG,
++		},
++		.port_id = port->id,
++		.bit_width = cfg->bit_width,
++		.line = cfg->channel_mode,
++		.channel_mode = 3, /* Stereo in the original MI2S interface. */
++		.ws_src = cfg->ws_src,
++	};
++	int ret;
++
++	if (cfg->bit_width != 16 || cfg->sample_rate != 48000 ||
++	    cfg->mono_stereo != AFE_PORT_I2S_STEREO)
++		return -EINVAL;
++
++	ret = afe_apr_send_pkt(port->afe, (struct apr_pkt *)&config, port, config.hdr.opcode);
++	if (ret)
++		return dev_err_probe(port->afe->dev, ret, "legacy MI2S configuration failed\n");
++	return q6afe_eos_port_start(port, cfg->sample_rate);
++}
++
+ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
+ 			   void *data, int param_id, int module_id, int psize,
+ 			   int token)
+@@ -1216,11 +1336,11 @@ int q6afe_port_stop(struct q6afe_port *port)
+ 	pkt->hdr.src_port = 0;
+ 	pkt->hdr.dest_port = 0;
+ 	pkt->hdr.token = index;
+-	pkt->hdr.opcode = AFE_PORT_CMD_DEVICE_STOP;
++	pkt->hdr.opcode = afe->eos_legacy ? AFE_LEGACY_PORT_STOP : AFE_PORT_CMD_DEVICE_STOP;
+ 	stop->port_id = port_id;
+ 	stop->reserved = 0;
+ 
+-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
++	ret = afe_apr_send_pkt(afe, pkt, port, pkt->hdr.opcode);
+ 	if (ret)
+ 		dev_err(afe->dev, "AFE close failed %d\n", ret);
+ 
+@@ -1250,6 +1370,8 @@ void q6afe_slim_port_prepare(struct q6afe_port *port,
+ 	pcfg->slim_cfg.shared_ch_mapping[1] = cfg->ch_mapping[1];
+ 	pcfg->slim_cfg.shared_ch_mapping[2] = cfg->ch_mapping[2];
+ 	pcfg->slim_cfg.shared_ch_mapping[3] = cfg->ch_mapping[3];
++	port->codec_addr = cfg->codec_addr;
++	port->codec_interface_addr = cfg->codec_interface_addr;
+ 
+ }
+ EXPORT_SYMBOL_GPL(q6afe_slim_port_prepare);
+@@ -1493,6 +1615,12 @@ int q6afe_port_start(struct q6afe_port *port)
+ 	int pkt_size;
+ 	void *p;
+ 
++	if (afe->eos_legacy) {
++		if (port->id == AFE_LEGACY_MI2S_RX)
++			return q6afe_eos_mi2s_start(port);
++		return q6afe_eos_slim_start(port);
++	}
++
+ 	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+ 				       AFE_MODULE_AUDIO_DEV_INTERFACE,
+ 				       sizeof(port->port_cfg));
+@@ -1625,7 +1753,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
+ 	init_waitqueue_head(&port->wait);
+ 
+ 	port->token = id;
+-	port->id = port_id;
++	port->id = q6afe_get_port_id(id);
+ 	port->afe = afe;
+ 	port->cfg_type = cfg_type;
+ 	kref_init(&port->refcount);
+@@ -1740,6 +1868,7 @@ static int q6afe_probe(struct apr_device *adev)
+ 
+ 	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
+ 	afe->apr = adev;
++	afe->eos_legacy = of_machine_is_compatible("nokia,eos");
+ 	mutex_init(&afe->lock);
+ 	init_waitqueue_head(&afe->wait);
+ 	afe->dev = dev;
+diff --git a/sound/soc/qcom/qdsp6/q6afe.h b/sound/soc/qcom/qdsp6/q6afe.h
+index 65d067607..7b72eb1bc 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.h
++++ b/sound/soc/qcom/qdsp6/q6afe.h
+@@ -170,6 +170,8 @@ struct q6afe_slim_cfg {
+ 	u16	data_format;
+ 	u16	num_channels;
+ 	u8	ch_mapping[AFE_MAX_CHAN_COUNT];
++	u8	codec_addr;
++	u8	codec_interface_addr;
+ };
+ 
+ struct q6afe_i2s_cfg {
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index 06a802f9d..c6b7ec935 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -26,6 +26,7 @@
+ #define ASM_STREAM_CMD_FLUSH			0x00010BCE
+ #define ASM_SESSION_CMD_PAUSE			0x00010BD3
+ #define ASM_DATA_CMD_EOS			0x00010BDB
++#define ASM_LEGACY_DATA_EVENT_EOS		0x00010BDD
+ #define ASM_DATA_EVENT_RENDERED_EOS		0x00010C1C
+ #define ASM_NULL_POPP_TOPOLOGY			0x00010C68
+ #define ASM_STREAM_CMD_FLUSH_READBUFS		0x00010C09
+@@ -34,10 +35,19 @@
+ #define ASM_CMD_SHARED_MEM_MAP_REGIONS		0x00010D92
+ #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010D93
+ #define ASM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010D94
++#define ASM_LEGACY_MEM_MAP_REGIONS		0x00010C45
++#define ASM_LEGACY_MEM_UNMAP_REGIONS		0x00010C46
+ #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2	0x00010D98
+ #define ASM_DATA_EVENT_WRITE_DONE_V2		0x00010D99
+ #define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2	0x00010DA3
+ #define ASM_SESSION_CMD_RUN_V2			0x00010DAA
++#define ASM_LEGACY_ENCODER_CONFIG		0x00010C2C
++#define ASM_LEGACY_SESSION_RUN			0x00010BD2
++#define ASM_LEGACY_DATA_READ			0x00010BDA
++#define ASM_LEGACY_READ_DONE			0x00010BE0
++#define ASM_LEGACY_DATA_WRITE			0x00010BD9
++#define ASM_LEGACY_WRITE_DONE			0x00010BDF
++#define ASM_LEGACY_MEDIA_FORMAT			0x00010BDC
+ #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2	0x00010DA5
+ #define ASM_MEDIA_FMT_MP3			0x00010BE9
+ #define ASM_MEDIA_FMT_FLAC			0x00010C16
+@@ -47,7 +57,12 @@
+ #define ASM_DATA_CMD_READ_V2			0x00010DAC
+ #define ASM_SESSION_CMD_SUSPEND			0x00010DEC
+ #define ASM_STREAM_CMD_OPEN_WRITE_V3		0x00010DB3
++#define ASM_STREAM_CMD_OPEN_WRITE_V2		0x00010D8F
++#define ASM_STREAM_CMD_OPEN_READ_V2		0x00010D8C
+ #define ASM_STREAM_CMD_OPEN_READ_V3                 0x00010DB4
++#define ASM_LEGACY_CAPTURE_TOPOLOGY		0x00010BE4
++#define ASM_LEGACY_PLAYBACK_TOPOLOGY		0x00010D83
++#define ASM_LEGACY_LINEAR_PCM			0x00010BE5
+ #define ASM_DATA_EVENT_READ_DONE_V2 0x00010D9A
+ #define ASM_STREAM_CMD_OPEN_READWRITE_V2        0x00010D8D
+ #define ASM_MEDIA_FMT_ALAC			0x00012f31
+@@ -204,6 +219,29 @@ struct asm_data_cmd_read_v2_done {
+ 	u32	buf_addr_msw;
+ };
+ 
++struct asm_lumia_data_read {
++	u32 address;
++	u32 size;
++	u32 id;
++} __packed;
++
++struct asm_lumia_data_write {
++	u32 address;
++	u32 size;
++	u32 id;
++	u32 timestamp_msw;
++	u32 timestamp_lsw;
++	u32 flags;
++} __packed;
++
++struct asm_lumia_pcm_format {
++	u16 channels;
++	u16 bits_per_sample;
++	u32 rate;
++	u16 is_signed;
++	u16 interleaved;
++} __packed;
++
+ struct asm_stream_cmd_open_read_v3 {
+ 	u32                    mode_flags;
+ 	u32                    src_endpointype;
+@@ -326,6 +364,51 @@ static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
+ 	return rc;
+ }
+ 
++static int q6asm_lumia_memory_map(struct audio_client *ac, int dir,
++				  phys_addr_t address, u32 size)
++{
++	struct q6asm *a = dev_get_drvdata(ac->dev->parent);
++	struct {
++		struct apr_hdr hdr;
++		union {
++			struct {
++				u16 pool;
++				u16 count;
++				u32 address;
++				u32 size;
++			} map;
++			struct {
++				u16 count;
++				u16 reserved;
++				u32 address;
++			} unmap;
++		} regions;
++	} __packed packet = {
++		.hdr = {
++			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
++			.token = (ac->session << 8) | dir,
++		},
++	};
++
++	if (upper_32_bits(address))
++		return -ERANGE;
++	if (size) {
++		packet.hdr.opcode = ASM_LEGACY_MEM_MAP_REGIONS;
++		packet.hdr.pkt_size = APR_HDR_SIZE + sizeof(packet.regions.map);
++		packet.regions.map.pool = ADSP_MEMORY_MAP_SHMEM8_4K_POOL;
++		packet.regions.map.count = 1;
++		packet.regions.map.address = lower_32_bits(address);
++		packet.regions.map.size = size;
++	} else {
++		packet.hdr.opcode = ASM_LEGACY_MEM_UNMAP_REGIONS;
++		packet.hdr.pkt_size = APR_HDR_SIZE + sizeof(packet.regions.unmap);
++		packet.regions.unmap.count = 1;
++		packet.regions.unmap.address = lower_32_bits(address);
++	}
++
++	return q6asm_apr_send_session_pkt(a, ac, (struct apr_pkt *)&packet, 0);
++}
++
+ static int __q6asm_memory_unmap(struct audio_client *ac,
+ 				phys_addr_t buf_add, int dir)
+ {
+@@ -335,6 +418,9 @@ static int __q6asm_memory_unmap(struct audio_client *ac,
+ 	int rc, pkt_size;
+ 	void *p;
+ 
++	if (of_machine_is_compatible("nokia,eos"))
++		return q6asm_lumia_memory_map(ac, dir, buf_add, 0);
++
+ 	if (ac->port[dir].mem_map_handle == 0) {
+ 		dev_err(ac->dev, "invalid mem handle\n");
+ 		return -EINVAL;
+@@ -404,7 +490,7 @@ int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac)
+ 
+ 	cnt = port->num_periods - 1;
+ 	if (cnt >= 0) {
+-		rc = __q6asm_memory_unmap(ac, port->buf[dir].phys, dir);
++		rc = __q6asm_memory_unmap(ac, port->buf[0].phys, dir);
+ 		if (rc < 0) {
+ 			dev_err(ac->dev, "%s: Memory_unmap_regions failed %d\n",
+ 				__func__, rc);
+@@ -444,6 +530,8 @@ static int __q6asm_memory_map_regions(struct audio_client *ac, int dir,
+ 
+ 	/* DSP expects size should be aligned to 4K */
+ 	buf_sz = ALIGN(buf_sz, 4096);
++	if (of_machine_is_compatible("nokia,eos"))
++		return q6asm_lumia_memory_map(ac, dir, ac->port[dir].buf[0].phys, buf_sz);
+ 
+ 	pkt_size = APR_HDR_SIZE + sizeof(*cmd) +
+ 		   (sizeof(*mregions) * num_regions);
+@@ -628,20 +716,26 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 		case ASM_STREAM_CMD_FLUSH:
+ 			client_event = ASM_CLIENT_EVENT_CMD_FLUSH_DONE;
+ 			break;
++		case ASM_LEGACY_SESSION_RUN:
+ 		case ASM_SESSION_CMD_RUN_V2:
+ 			client_event = ASM_CLIENT_EVENT_CMD_RUN_DONE;
+ 			break;
+ 		case ASM_STREAM_CMD_CLOSE:
+ 			client_event = ASM_CLIENT_EVENT_CMD_CLOSE_DONE;
+ 			break;
++		case ASM_DATA_CMD_EOS:
++			goto done;
+ 		case ASM_STREAM_CMD_FLUSH_READBUFS:
+ 			client_event = ASM_CLIENT_EVENT_CMD_OUT_FLUSH_DONE;
+ 			break;
+ 		case ASM_STREAM_CMD_OPEN_WRITE_V3:
++		case ASM_STREAM_CMD_OPEN_WRITE_V2:
++		case ASM_STREAM_CMD_OPEN_READ_V2:
+ 		case ASM_STREAM_CMD_OPEN_READ_V3:
+ 		case ASM_STREAM_CMD_OPEN_READWRITE_V2:
+ 		case ASM_STREAM_CMD_SET_ENCDEC_PARAM:
+ 		case ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2:
++		case ASM_LEGACY_MEDIA_FORMAT:
+ 		case ASM_DATA_CMD_REMOVE_INITIAL_SILENCE:
+ 		case ASM_DATA_CMD_REMOVE_TRAILING_SILENCE:
+ 			if (result->status != 0) {
+@@ -670,10 +764,12 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 		ret = 0;
+ 		goto done;
+ 
++	case ASM_LEGACY_WRITE_DONE:
+ 	case ASM_DATA_EVENT_WRITE_DONE_V2:
+ 		client_event = ASM_CLIENT_EVENT_DATA_WRITE_DONE;
+ 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
+ 			phys_addr_t phys;
++			bool legacy = hdr->opcode == ASM_LEGACY_WRITE_DONE;
+ 			unsigned long flags;
+ 			int token = hdr->token & ASM_WRITE_TOKEN_MASK;
+ 
+@@ -681,7 +777,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 
+ 			port =  &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
+ 
+-			if (!port->buf) {
++			if (!port->buf || token >= port->num_periods) {
+ 				spin_unlock_irqrestore(&ac->lock, flags);
+ 				ret = 0;
+ 				goto done;
+@@ -689,8 +785,9 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 
+ 			phys = port->buf[token].phys;
+ 
+-			if (lower_32_bits(phys) != result->opcode ||
+-			    upper_32_bits(phys) != result->status) {
++			if (data->payload_size < sizeof(*result) ||
++			    lower_32_bits(phys) != result->opcode ||
++			    (legacy ? 0 : upper_32_bits(phys)) != result->status) {
+ 				dev_err(ac->dev, "Expected addr %pa\n",
+ 					&port->buf[token].phys);
+ 				spin_unlock_irqrestore(&ac->lock, flags);
+@@ -700,16 +797,26 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 			spin_unlock_irqrestore(&ac->lock, flags);
+ 		}
+ 		break;
++	case ASM_LEGACY_READ_DONE:
+ 	case ASM_DATA_EVENT_READ_DONE_V2:
+ 		client_event = ASM_CLIENT_EVENT_DATA_READ_DONE;
+ 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
+ 			struct asm_data_cmd_read_v2_done *done = data->payload;
++			bool legacy = hdr->opcode == ASM_LEGACY_READ_DONE;
+ 			unsigned long flags;
+ 			phys_addr_t phys;
++			u32 address_msw;
++
++			if (data->payload_size < (legacy ? 2 * sizeof(u32) : sizeof(*done)) ||
++			    done->status) {
++				ret = -EIO;
++				goto done;
++			}
++			address_msw = legacy ? 0 : done->buf_addr_msw;
+ 
+ 			spin_lock_irqsave(&ac->lock, flags);
+ 			port =  &ac->port[SNDRV_PCM_STREAM_CAPTURE];
+-			if (!port->buf) {
++			if (!port->buf || hdr->token >= port->num_periods) {
+ 				spin_unlock_irqrestore(&ac->lock, flags);
+ 				ret = 0;
+ 				goto done;
+@@ -717,12 +824,12 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 
+ 			phys = port->buf[hdr->token].phys;
+ 
+-			if (upper_32_bits(phys) != done->buf_addr_msw ||
++			if (upper_32_bits(phys) != address_msw ||
+ 			    lower_32_bits(phys) != done->buf_addr_lsw) {
+ 				dev_err(ac->dev, "Expected addr %pa %08x-%08x\n",
+ 					&port->buf[hdr->token].phys,
+ 					done->buf_addr_lsw,
+-					done->buf_addr_msw);
++					address_msw);
+ 				spin_unlock_irqrestore(&ac->lock, flags);
+ 				ret = -EINVAL;
+ 				goto done;
+@@ -731,6 +838,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
+ 		}
+ 
+ 		break;
++	case ASM_LEGACY_DATA_EVENT_EOS:
+ 	case ASM_DATA_EVENT_RENDERED_EOS:
+ 		client_event = ASM_CLIENT_EVENT_CMD_EOS_DONE;
+ 		break;
+@@ -776,6 +884,8 @@ static int q6asm_srvc_callback(struct apr_device *adev,
+ 	switch (hdr->opcode) {
+ 	case APR_BASIC_RSP_RESULT:
+ 		switch (result->opcode) {
++		case ASM_LEGACY_MEM_MAP_REGIONS:
++		case ASM_LEGACY_MEM_UNMAP_REGIONS:
+ 		case ASM_CMD_SHARED_MEM_MAP_REGIONS:
+ 		case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
+ 			ac->result = *result;
+@@ -929,6 +1039,7 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
+ 		     uint16_t bits_per_sample, bool is_gapless)
+ {
+ 	struct asm_stream_cmd_open_write_v3 *open;
++	bool legacy = of_machine_is_compatible("nokia,eos");
+ 	struct apr_pkt *pkt;
+ 	void *p;
+ 	int rc, pkt_size;
+@@ -943,7 +1054,7 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
+ 	open = p + APR_HDR_SIZE;
+ 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
+ 
+-	pkt->hdr.opcode = ASM_STREAM_CMD_OPEN_WRITE_V3;
++	pkt->hdr.opcode = legacy ? ASM_STREAM_CMD_OPEN_WRITE_V2 : ASM_STREAM_CMD_OPEN_WRITE_V3;
+ 	open->mode_flags = 0x00;
+ 	open->mode_flags |= ASM_LEGACY_STREAM_SESSION;
+ 	if (is_gapless)
+@@ -952,14 +1063,14 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
+ 	/* source endpoint : matrix */
+ 	open->sink_endpointype = ASM_END_POINT_DEVICE_MATRIX;
+ 	open->bits_per_sample = bits_per_sample;
+-	open->postprocopo_id = ASM_NULL_POPP_TOPOLOGY;
++	open->postprocopo_id = legacy ? ASM_LEGACY_PLAYBACK_TOPOLOGY : ASM_NULL_POPP_TOPOLOGY;
+ 
+ 	switch (format) {
+ 	case SND_AUDIOCODEC_MP3:
+ 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
+ 		break;
+ 	case FORMAT_LINEAR_PCM:
+-		open->dec_fmt_id = ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;
++		open->dec_fmt_id = legacy ? ASM_LEGACY_LINEAR_PCM : ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;
+ 		break;
+ 	case SND_AUDIOCODEC_FLAC:
+ 		open->dec_fmt_id = ASM_MEDIA_FMT_FLAC;
+@@ -1025,7 +1136,8 @@ static int __q6asm_run(struct audio_client *ac, uint32_t stream_id,
+ 
+ 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
+ 
+-	pkt->hdr.opcode = ASM_SESSION_CMD_RUN_V2;
++	pkt->hdr.opcode = of_machine_is_compatible("nokia,eos") ?
++			  ASM_LEGACY_SESSION_RUN : ASM_SESSION_CMD_RUN_V2;
+ 	run->flags = flags;
+ 	run->time_lsw = lsw_ts;
+ 	run->time_msw = msw_ts;
+@@ -1077,6 +1189,31 @@ int q6asm_run_nowait(struct audio_client *ac, uint32_t stream_id,
+ }
+ EXPORT_SYMBOL_GPL(q6asm_run_nowait);
+ 
++static int q6asm_lumia_playback_format(struct audio_client *ac, u32 stream_id,
++				      u32 rate, u32 channels, u16 bits_per_sample)
++{
++	struct {
++		struct apr_hdr hdr;
++		u32 format;
++		u32 size;
++		struct asm_lumia_pcm_format pcm;
++	} __packed packet = {
++		.format = ASM_LEGACY_LINEAR_PCM,
++		.size = sizeof(packet.pcm),
++		.pcm = {
++			.channels = channels,
++			.bits_per_sample = bits_per_sample,
++			.rate = rate,
++			.is_signed = 1,
++			.interleaved = 1,
++		},
++	};
++
++	q6asm_add_hdr(ac, (struct apr_hdr *)&packet, sizeof(packet), true, stream_id);
++	packet.hdr.opcode = ASM_LEGACY_MEDIA_FORMAT;
++	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&packet);
++}
++
+ /**
+  * q6asm_media_format_block_multi_ch_pcm() - setup pcm configuration
+  *
+@@ -1101,6 +1238,9 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
+ 	void *p;
+ 	int rc, pkt_size;
+ 
++	if (of_machine_is_compatible("nokia,eos"))
++		return q6asm_lumia_playback_format(ac, stream_id, rate, channels, bits_per_sample);
++
+ 	pkt_size = APR_HDR_SIZE + sizeof(*fmt);
+ 	p = kzalloc(pkt_size, GFP_KERNEL);
+ 	if (!p)
+@@ -1383,6 +1523,41 @@ int q6asm_stream_remove_trailing_silence(struct audio_client *ac, uint32_t strea
+ }
+ EXPORT_SYMBOL_GPL(q6asm_stream_remove_trailing_silence);
+ 
++static int q6asm_lumia_pcm_config(struct audio_client *ac, u32 stream_id,
++				  u32 rate, u32 channels, u16 bits_per_sample)
++{
++	struct {
++		struct apr_hdr hdr;
++		u32 param_id;
++		u32 param_size;
++		struct {
++			u32 frames_per_buffer;
++			u32 format;
++			u32 size;
++			struct asm_lumia_pcm_format pcm;
++		} config;
++	} __packed packet = {
++		.param_id = ASM_LEGACY_ENCODER_CONFIG,
++		.param_size = sizeof(packet.config),
++		.config = {
++			.frames_per_buffer = 1,
++			.format = ASM_LEGACY_LINEAR_PCM,
++			.size = sizeof(packet.config.pcm),
++			.pcm = {
++				.channels = channels,
++				.bits_per_sample = bits_per_sample,
++				.rate = rate,
++				.is_signed = 1,
++				.interleaved = 1,
++			},
++		},
++	};
++
++	q6asm_add_hdr(ac, (struct apr_hdr *)&packet, sizeof(packet), true, stream_id);
++	packet.hdr.opcode = ASM_STREAM_CMD_SET_ENCDEC_PARAM;
++	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&packet);
++}
++
+ /**
+  * q6asm_enc_cfg_blk_pcm_format_support() - setup pcm configuration for capture
+  *
+@@ -1406,6 +1581,9 @@ int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
+ 	int pkt_size, rc;
+ 	void *p;
+ 
++	if (of_machine_is_compatible("nokia,eos"))
++		return q6asm_lumia_pcm_config(ac, stream_id, rate, channels, bits_per_sample);
++
+ 	pkt_size = APR_HDR_SIZE + sizeof(*enc_cfg);
+ 	p = kzalloc(pkt_size, GFP_KERNEL);
+ 	if (!p)
+@@ -1451,7 +1629,9 @@ EXPORT_SYMBOL_GPL(q6asm_enc_cfg_blk_pcm_format_support);
+  */
+ int q6asm_read(struct audio_client *ac, uint32_t stream_id)
+ {
++	bool legacy = of_machine_is_compatible("nokia,eos");
+ 	struct asm_data_cmd_read_v2 *read;
++	struct asm_lumia_data_read *old_read;
+ 	struct audio_port_data *port;
+ 	struct audio_buffer *ab;
+ 	struct apr_pkt *pkt;
+@@ -1460,25 +1640,31 @@ int q6asm_read(struct audio_client *ac, uint32_t stream_id)
+ 	int rc = 0;
+ 	void *p;
+ 
+-	pkt_size = APR_HDR_SIZE + sizeof(*read);
++	pkt_size = APR_HDR_SIZE + (legacy ? sizeof(*old_read) : sizeof(*read));
+ 	p = kzalloc(pkt_size, GFP_ATOMIC);
+ 	if (!p)
+ 		return -ENOMEM;
+ 
+ 	pkt = p;
+-	read = p + APR_HDR_SIZE;
+-
+ 	spin_lock_irqsave(&ac->lock, flags);
+ 	port = &ac->port[SNDRV_PCM_STREAM_CAPTURE];
+ 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
+ 	ab = &port->buf[port->dsp_buf];
+-	pkt->hdr.opcode = ASM_DATA_CMD_READ_V2;
+-	read->buf_addr_lsw = lower_32_bits(ab->phys);
+-	read->buf_addr_msw = upper_32_bits(ab->phys);
+-	read->mem_map_handle = port->mem_map_handle;
+-
+-	read->buf_size = ab->size;
+-	read->seq_id = port->dsp_buf;
++	if (legacy) {
++		old_read = p + APR_HDR_SIZE;
++		pkt->hdr.opcode = ASM_LEGACY_DATA_READ;
++		old_read->address = lower_32_bits(ab->phys);
++		old_read->size = ab->size;
++		old_read->id = port->dsp_buf;
++	} else {
++		read = p + APR_HDR_SIZE;
++		pkt->hdr.opcode = ASM_DATA_CMD_READ_V2;
++		read->buf_addr_lsw = lower_32_bits(ab->phys);
++		read->buf_addr_msw = upper_32_bits(ab->phys);
++		read->mem_map_handle = port->mem_map_handle;
++		read->buf_size = ab->size;
++		read->seq_id = port->dsp_buf;
++	}
+ 	pkt->hdr.token = port->dsp_buf;
+ 
+ 	port->dsp_buf++;
+@@ -1502,6 +1688,7 @@ static int __q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
+ 		uint32_t format, uint16_t bits_per_sample)
+ {
+ 	struct asm_stream_cmd_open_read_v3 *open;
++	bool legacy = of_machine_is_compatible("nokia,eos");
+ 	struct apr_pkt *pkt;
+ 	int pkt_size, rc;
+ 	void *p;
+@@ -1515,11 +1702,11 @@ static int __q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
+ 	open = p + APR_HDR_SIZE;
+ 
+ 	q6asm_add_hdr(ac, &pkt->hdr,  pkt_size, true, stream_id);
+-	pkt->hdr.opcode = ASM_STREAM_CMD_OPEN_READ_V3;
++	pkt->hdr.opcode = legacy ? ASM_STREAM_CMD_OPEN_READ_V2 : ASM_STREAM_CMD_OPEN_READ_V3;
+ 	/* Stream prio : High, provide meta info with encoded frames */
+ 	open->src_endpointype = ASM_END_POINT_DEVICE_MATRIX;
+ 
+-	open->preprocopo_id = ASM_STREAM_POSTPROC_TOPO_ID_NONE;
++	open->preprocopo_id = legacy ? ASM_LEGACY_CAPTURE_TOPOLOGY : ASM_STREAM_POSTPROC_TOPO_ID_NONE;
+ 	open->bits_per_sample = bits_per_sample;
+ 	open->mode_flags = 0x0;
+ 
+@@ -1529,13 +1716,15 @@ static int __q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
+ 	switch (format) {
+ 	case FORMAT_LINEAR_PCM:
+ 		open->mode_flags |= 0x00;
+-		open->enc_cfg_id = ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;
++		open->enc_cfg_id = legacy ? ASM_LEGACY_LINEAR_PCM : ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;
+ 		break;
+ 	default:
+ 		pr_err("Invalid format[%d]\n", format);
+ 	}
+ 
+ 	rc = q6asm_ac_send_cmd_sync(ac, pkt);
++	if (rc >= 0)
++		ac->io_mode |= ASM_TUN_READ_IO_MODE;
+ 
+ 	kfree(pkt);
+ 	return rc;
+@@ -1574,6 +1763,8 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags)
+ {
+ 	struct asm_data_cmd_write_v2 *write;
++	struct asm_lumia_data_write *old_write;
++	bool legacy = of_machine_is_compatible("nokia,eos");
+ 	struct audio_port_data *port;
+ 	struct audio_buffer *ab;
+ 	unsigned long flags;
+@@ -1582,13 +1773,12 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 	int rc = 0;
+ 	void *p;
+ 
+-	pkt_size = APR_HDR_SIZE + sizeof(*write);
++	pkt_size = APR_HDR_SIZE + (legacy ? sizeof(*old_write) : sizeof(*write));
+ 	p = kzalloc(pkt_size, GFP_ATOMIC);
+ 	if (!p)
+ 		return -ENOMEM;
+ 
+ 	pkt = p;
+-	write = p + APR_HDR_SIZE;
+ 
+ 	spin_lock_irqsave(&ac->lock, flags);
+ 	port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
+@@ -1596,17 +1786,27 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
+ 
+ 	ab = &port->buf[port->dsp_buf];
+ 	pkt->hdr.token = port->dsp_buf | (len << ASM_WRITE_TOKEN_LEN_SHIFT);
+-	pkt->hdr.opcode = ASM_DATA_CMD_WRITE_V2;
+-	write->buf_addr_lsw = lower_32_bits(ab->phys);
+-	write->buf_addr_msw = upper_32_bits(ab->phys);
+-	write->buf_size = len;
+-	write->seq_id = port->dsp_buf;
+-	write->timestamp_lsw = lsw_ts;
+-	write->timestamp_msw = msw_ts;
+-	write->mem_map_handle =
+-	    ac->port[SNDRV_PCM_STREAM_PLAYBACK].mem_map_handle;
+-
+-	write->flags = wflags;
++	if (legacy) {
++		old_write = p + APR_HDR_SIZE;
++		pkt->hdr.opcode = ASM_LEGACY_DATA_WRITE;
++		old_write->address = lower_32_bits(ab->phys);
++		old_write->size = len;
++		old_write->id = port->dsp_buf;
++		old_write->timestamp_msw = msw_ts;
++		old_write->timestamp_lsw = lsw_ts;
++		old_write->flags = wflags;
++	} else {
++		write = p + APR_HDR_SIZE;
++		pkt->hdr.opcode = ASM_DATA_CMD_WRITE_V2;
++		write->buf_addr_lsw = lower_32_bits(ab->phys);
++		write->buf_addr_msw = upper_32_bits(ab->phys);
++		write->buf_size = len;
++		write->seq_id = port->dsp_buf;
++		write->timestamp_lsw = lsw_ts;
++		write->timestamp_msw = msw_ts;
++		write->mem_map_handle = port->mem_map_handle;
++		write->flags = wflags;
++	}
+ 
+ 	port->dsp_buf++;
+ 
+diff --git a/drivers/remoteproc/qcom_msm8960_adsp.c b/drivers/remoteproc/qcom_msm8960_adsp.c
+new file mode 100644
+index 0000000..dc757df
+--- /dev/null
++++ b/drivers/remoteproc/qcom_msm8960_adsp.c
+@@ -0,0 +1,267 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Signed QDSP6 firmware loader for the Nokia Lumia 1020. */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/elf.h>
++#include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/remoteproc.h>
++#include <linux/soc/qcom/mdt_loader.h>
++
++#include "qcom_common.h"
++#include "remoteproc_internal.h"
++
++#define MSM8960_ADSP_PAS_ID	1
++#define MSM8960_ADSP_RAMP_UV	743750
++#define MSM8960_ADSP_RUN_UV	1050000
++
++struct msm8960_adsp_region {
++	phys_addr_t base;
++	size_t size;
++	void __iomem *io;
++};
++
++struct msm8960_adsp {
++	struct device *dev;
++	struct regulator *vdd;
++	struct clk_bulk_data clocks[3];
++	struct msm8960_adsp_region ddr;
++	struct msm8960_adsp_region tcm;
++	struct qcom_rproc_subdev smd;
++};
++
++static int msm8960_adsp_prepare(struct rproc *rproc)
++{
++	struct msm8960_adsp *adsp = rproc->priv;
++	int ret;
++
++	ret = regulator_set_voltage(adsp->vdd, MSM8960_ADSP_RAMP_UV,
++				    MSM8960_ADSP_RAMP_UV);
++	if (ret)
++		return ret;
++	ret = regulator_enable(adsp->vdd);
++	if (ret)
++		return ret;
++
++	usleep_range(100, 200);
++	ret = regulator_set_voltage(adsp->vdd, MSM8960_ADSP_RUN_UV,
++				    MSM8960_ADSP_RUN_UV);
++	if (!ret)
++		ret = clk_bulk_prepare_enable(ARRAY_SIZE(adsp->clocks),
++					      adsp->clocks);
++	if (ret)
++		regulator_disable(adsp->vdd);
++
++	return ret;
++}
++
++static int msm8960_adsp_unprepare(struct rproc *rproc)
++{
++	struct msm8960_adsp *adsp = rproc->priv;
++
++	clk_bulk_disable_unprepare(ARRAY_SIZE(adsp->clocks), adsp->clocks);
++	return regulator_disable(adsp->vdd);
++}
++
++static void __iomem *msm8960_adsp_segment(const struct msm8960_adsp_region *region,
++					 const struct elf32_phdr *phdr)
++{
++	u64 offset;
++
++	if (phdr->p_paddr < region->base)
++		return NULL;
++
++	offset = phdr->p_paddr - region->base;
++	if (offset > region->size || phdr->p_memsz > region->size - offset)
++		return NULL;
++
++	return region->io + offset;
++}
++
++static int msm8960_adsp_load(struct rproc *rproc, const struct firmware *fw)
++{
++	struct msm8960_adsp *adsp = rproc->priv;
++	const struct elf32_hdr *ehdr = (const void *)fw->data;
++	const struct elf32_phdr *phdrs = (const void *)(ehdr + 1);
++	void __iomem *segment;
++	int ret, i;
++
++	/* PAS metadata expects the header table immediately after the ELF header. */
++	if (ehdr->e_ident[EI_CLASS] != ELFCLASS32 ||
++	    ehdr->e_phoff != sizeof(*ehdr) ||
++	    ehdr->e_phentsize != sizeof(*phdrs) ||
++	    ehdr->e_phnum > (fw->size - sizeof(*ehdr)) / sizeof(*phdrs))
++		return -EINVAL;
++
++	for (i = 0; i < ehdr->e_phnum; i++) {
++		const struct elf32_phdr *phdr = &phdrs[i];
++
++		if (phdr->p_type != PT_LOAD || !phdr->p_memsz ||
++		    (phdr->p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH)
++			continue;
++
++		if (phdr->p_flags & QCOM_MDT_RELOCATABLE ||
++		    phdr->p_filesz > phdr->p_memsz ||
++		    (phdr->p_filesz &&
++		     (phdr->p_offset > fw->size ||
++		      phdr->p_filesz > fw->size - phdr->p_offset)))
++			return -EINVAL;
++
++		segment = msm8960_adsp_segment(&adsp->ddr, phdr);
++		if (!segment)
++			segment = msm8960_adsp_segment(&adsp->tcm, phdr);
++		if (!segment) {
++			dev_err(adsp->dev, "firmware segment %d is outside DSP memory\n", i);
++			return -EINVAL;
++		}
++	}
++
++	ret = qcom_mdt_pas_init(adsp->dev, fw, rproc->firmware,
++			       MSM8960_ADSP_PAS_ID, adsp->ddr.base, NULL);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++
++	for (i = 0; i < ehdr->e_phnum; i++) {
++		const struct elf32_phdr *phdr = &phdrs[i];
++
++		if (phdr->p_type != PT_LOAD || !phdr->p_memsz ||
++		    (phdr->p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH)
++			continue;
++
++		segment = msm8960_adsp_segment(&adsp->ddr, phdr);
++		if (!segment)
++			segment = msm8960_adsp_segment(&adsp->tcm, phdr);
++		if (phdr->p_filesz)
++			memcpy_toio(segment, fw->data + phdr->p_offset, phdr->p_filesz);
++		memset_io(segment + phdr->p_filesz, 0, phdr->p_memsz - phdr->p_filesz);
++	}
++	wmb();
++	return 0;
++}
++
++static int msm8960_adsp_start(struct rproc *rproc)
++{
++	struct msm8960_adsp *adsp = rproc->priv;
++	int ret;
++
++	ret = qcom_scm_pas_auth_and_reset(MSM8960_ADSP_PAS_ID);
++	if (ret)
++		dev_err(adsp->dev, "ADSP PAS start failed: %d\n", ret);
++	return ret > 0 ? -EIO : ret;
++}
++
++static int msm8960_adsp_stop(struct rproc *rproc)
++{
++	int ret = qcom_scm_pas_shutdown(MSM8960_ADSP_PAS_ID);
++
++	return ret > 0 ? -EIO : ret;
++}
++
++static const struct rproc_ops msm8960_adsp_ops = {
++	.prepare = msm8960_adsp_prepare,
++	.unprepare = msm8960_adsp_unprepare,
++	.sanity_check = rproc_elf_sanity_check,
++	.load = msm8960_adsp_load,
++	.start = msm8960_adsp_start,
++	.stop = msm8960_adsp_stop,
++};
++
++static int msm8960_adsp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm8960_adsp *adsp;
++	struct device_node *node;
++	struct reserved_mem *mem;
++	struct resource *tcm;
++	struct rproc *rproc;
++	const char *firmware;
++	int ret;
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++	if (!qcom_scm_pas_supported(MSM8960_ADSP_PAS_ID))
++		return -ENODEV;
++
++	ret = of_property_read_string(dev->of_node, "firmware-name", &firmware);
++	if (ret)
++		return ret;
++	rproc = devm_rproc_alloc(dev, dev_name(dev), &msm8960_adsp_ops,
++				 firmware, sizeof(*adsp));
++	if (!rproc)
++		return -ENOMEM;
++
++	adsp = rproc->priv;
++	adsp->dev = dev;
++	adsp->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(adsp->vdd))
++		return dev_err_probe(dev, PTR_ERR(adsp->vdd), "missing DSP supply\n");
++
++	adsp->clocks[0].id = "adm";
++	adsp->clocks[1].id = "adm-pbus";
++	adsp->clocks[2].id = "xo";
++	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(adsp->clocks), adsp->clocks);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing DSP clocks\n");
++
++	node = of_parse_phandle(dev->of_node, "memory-region", 0);
++	mem = of_reserved_mem_lookup(node);
++	of_node_put(node);
++	if (!mem)
++		return dev_err_probe(dev, -EINVAL, "missing DSP reserved memory\n");
++
++	adsp->ddr.base = mem->base;
++	adsp->ddr.size = mem->size;
++	adsp->ddr.io = devm_ioremap_wc(dev, mem->base, mem->size);
++	if (!adsp->ddr.io)
++		return -ENOMEM;
++
++	adsp->tcm.io = devm_platform_get_and_ioremap_resource(pdev, 0, &tcm);
++	if (IS_ERR(adsp->tcm.io))
++		return PTR_ERR(adsp->tcm.io);
++	adsp->tcm.base = tcm->start;
++	adsp->tcm.size = resource_size(tcm);
++
++	rproc->auto_boot = false;
++	platform_set_drvdata(pdev, rproc);
++	qcom_add_smd_subdev(rproc, &adsp->smd);
++	ret = rproc_add(rproc);
++	if (ret)
++		qcom_remove_smd_subdev(rproc, &adsp->smd);
++
++	return ret;
++}
++
++static void msm8960_adsp_remove(struct platform_device *pdev)
++{
++	struct rproc *rproc = platform_get_drvdata(pdev);
++	struct msm8960_adsp *adsp = rproc->priv;
++
++	rproc_del(rproc);
++	qcom_remove_smd_subdev(rproc, &adsp->smd);
++}
++
++static const struct of_device_id msm8960_adsp_of_match[] = {
++	{ .compatible = "nokia,eos-adsp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, msm8960_adsp_of_match);
++
++static struct platform_driver msm8960_adsp_driver = {
++	.probe = msm8960_adsp_probe,
++	.remove_new = msm8960_adsp_remove,
++	.driver = {
++		.name = "qcom-msm8960-adsp",
++		.of_match_table = msm8960_adsp_of_match,
++	},
++};
++module_platform_driver(msm8960_adsp_driver);
++
++MODULE_DESCRIPTION("Nokia Lumia 1020 audio DSP remoteproc");
++MODULE_LICENSE("GPL");

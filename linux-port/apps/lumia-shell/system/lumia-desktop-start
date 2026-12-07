@@ -1,0 +1,64 @@
+#!/bin/sh
+# Start Lumia 1020 Wayland (Sway pixman 2D) + Pure-Black Qt6 Shell cleanly
+set -u
+
+# 0. Ensure /dev/shm is mounted as tmpfs (required for Wayland wl_shm, keymap, grim, Qt6)
+mkdir -p /dev/shm
+mountpoint -q /dev/shm 2>/dev/null || mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+
+# 1. Start eudev so libinput recognizes touchscreen & all hardware buttons
+if ! pgrep -x udevd >/dev/null 2>&1; then
+    nohup /sbin/udevd --daemon </dev/null >/dev/null 2>&1
+fi
+udevadm trigger --type=subsystems --action=add 2>/dev/null || true
+udevadm trigger --type=devices --action=add 2>/dev/null || true
+udevadm settle --timeout=5 2>/dev/null || true
+
+# 2. Cleanly stop any previous desktop session
+killall lumia-shell wvkbd-mobintl 2>/dev/null || true
+killall sway 2>/dev/null || true
+sleep 0.4
+killall -9 lumia-shell sway seatd 2>/dev/null || true
+rm -rf /run/lumia-xdg /run/seatd.sock
+sleep 0.3
+
+# 3. Start seatd detached
+nohup /usr/bin/seatd -g root </dev/null >/run/seatd.log 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -S /run/seatd.sock ] && break
+    sleep 0.2
+done
+
+# 4. Runtime dirs & Adreno 225 GLES2 hardware-accelerated Wayland environment
+export XDG_RUNTIME_DIR=/run/lumia-xdg
+export XDG_CONFIG_HOME=/etc/lumia
+export SEATD_SOCK=/run/seatd.sock
+export LIBSEAT_BACKEND=seatd
+export WLR_NO_HARDWARE_CURSORS=1
+export QT_QPA_PLATFORM=wayland
+export LANG=C.UTF-8
+mkdir -p "$XDG_RUNTIME_DIR" /etc/lumia/foot
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+# Restore comfortable AMOLED brightness before showing desktop
+BL="$(ls -d /sys/class/backlight/*/brightness 2>/dev/null | head -n1)"
+rm -f /run/lumia-screen-off
+[ -n "$BL" ] && echo 140 > "$BL" 2>/dev/null || true
+
+# 5. Launch Sway with Adreno 225 GLES2 GPU acceleration (auto-fallback to pixman 2D)
+if [ -c /dev/dri/renderD128 ] && [ -e /usr/lib/dri/msm_dri.so ]; then
+    WLR_RENDERER=gles2 WLR_DRM_NO_MODIFIERS=1 \
+        nohup /usr/bin/sway -c /etc/lumia/sway.conf </dev/null >/run/lumia-sway.log 2>&1 &
+    SPID=$!
+    sleep 2.5
+    if kill -0 "$SPID" 2>/dev/null; then
+        echo "gles2" > /run/lumia-gpu-mode
+        exit 0
+    fi
+fi
+
+# Fallback: rock-solid CPU 2D pixman renderer
+export WLR_RENDERER=pixman
+export WLR_ALLOCATOR=drm_dumb
+echo "pixman" > /run/lumia-gpu-mode
+nohup /usr/bin/sway -c /etc/lumia/sway.conf </dev/null >/run/lumia-sway.log 2>&1 &

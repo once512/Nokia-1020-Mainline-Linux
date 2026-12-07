@@ -1,0 +1,94 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 01/19] ARM: qcom: platsmp: Support qcom,mppark secondary CPU boot for Lumia UEFI
+
+Windows Phone 8.x UEFI firmware on Qualcomm MSM8960 Nokia Lumia devices
+parks secondary Krait CPUs in the ACPI MP Parking Protocol mailbox rather
+than leaving them in cold reset behind SAW2/SCSS registers.
+
+Add qcom,mppark SMP boot support in platsmp.c so secondary CPUs wake
+cleanly (verified ~0.14 ms secondary bring-up on Nokia Lumia 1020 RM-875).
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/arch/arm/mach-qcom/platsmp.c b/arch/arm/mach-qcom/platsmp.c
+index eca2fe0f4..55bd46d6d 100644
+--- a/arch/arm/mach-qcom/platsmp.c
++++ b/arch/arm/mach-qcom/platsmp.c
+@@ -14,8 +14,10 @@
+ #include <linux/of_address.h>
+ #include <linux/smp.h>
+ #include <linux/io.h>
++#include <linux/sizes.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ 
++#include <asm/barrier.h>
+ #include <asm/smp_plat.h>
+ 
+ 
+@@ -404,3 +406,66 @@ static const struct smp_operations qcom_smp_kpssv2_ops __initconst = {
+ #endif
+ };
+ CPU_METHOD_OF_DECLARE(qcom_smp_kpssv2, "qcom,kpss-acc-v2", &qcom_smp_kpssv2_ops);
++
++/*
++ * Windows Phone 8.1 Qualcomm UEFI (MpParkDxe.dll) boots secondary CPUs during
++ * POST and parks them in an ARM ACPI MP Parking Protocol v1 spin-loop (WFI).
++ * Wake the target CPU via its 4 KiB parking mailbox instead of cold-resetting.
++ */
++static void __init qcom_mppark_prepare_cpus(unsigned int max_cpus)
++{
++	pr_info("qcom-mppark: using UEFI ACPI MP Parking Protocol for SMP\n");
++}
++
++static int qcom_mppark_boot_secondary(unsigned int cpu, struct task_struct *idle)
++{
++	struct device_node *cpu_node;
++	void __iomem *mbox;
++	u32 parked_addr = 0;
++	u32 entry_phys;
++	u32 cpu_id;
++	int ret;
++
++	cpu_node = of_get_cpu_node(cpu, NULL);
++	if (!cpu_node)
++		return -ENODEV;
++
++	ret = of_property_read_u32(cpu_node, "qcom,parked-addr", &parked_addr);
++	of_node_put(cpu_node);
++	if (ret || !parked_addr) {
++		pr_err("qcom-mppark: CPU%u missing qcom,parked-addr\n", cpu);
++		return -EINVAL;
++	}
++
++	mbox = ioremap(parked_addr, SZ_4K);
++	if (!mbox)
++		return -ENOMEM;
++
++	entry_phys = (u32)__pa_symbol(secondary_startup_arm);
++	cpu_id = cpu_logical_map(cpu);
++
++	pr_info("qcom-mppark: waking CPU%u (id=%u) via mailbox 0x%08x -> 0x%08x\n",
++		cpu, cpu_id, parked_addr, entry_phys);
++
++	/* Write 64-bit JumpAddress first, then ProcessorId, then send wakeup IPI */
++	writel_relaxed(entry_phys, mbox + 0x08);
++	writel_relaxed(0, mbox + 0x0c);
++	wmb();
++	writel_relaxed(cpu_id, mbox + 0x00);
++	dsb(sy);
++	iounmap(mbox);
++
++	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
++	sev();
++
++	return 0;
++}
++
++static const struct smp_operations qcom_smp_mppark_ops __initconst = {
++	.smp_prepare_cpus	= qcom_mppark_prepare_cpus,
++	.smp_boot_secondary	= qcom_mppark_boot_secondary,
++#ifdef CONFIG_HOTPLUG_CPU
++	.cpu_die		= qcom_cpu_die,
++#endif
++};
++CPU_METHOD_OF_DECLARE(qcom_smp_mppark, "qcom,mppark", &qcom_smp_mppark_ops);

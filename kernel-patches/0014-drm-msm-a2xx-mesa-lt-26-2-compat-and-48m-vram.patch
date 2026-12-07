@@ -1,0 +1,46 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 14/19] drm/msm/a2xx: [COMPAT] Report GPU_ID 220 for Mesa < 26.2 and default VRAM to 48 MiB
+
+Optional userspace-compatibility patch for distributions shipping Mesa
+earlier than 26.2 (prior to upstream Mesa MR !41702, which added the
+single-line GPUId(225) alias into the Freedreno FD220 table):
+
+1. adreno_gpu.c: Return 220 for MSM_PARAM_GPU_ID on Adreno 225 so stock
+   Mesa 26.1.x Freedreno (FD220) activates hardware GLES 2.0 out of the
+   box without rebuilding Mesa.
+2. msm_drv.c: Raise default msm.vram carveout from 16m to 48m to prevent
+   -ENOSPC under triple-buffered Wayland GLES2 + fullscreen mpv --vo=gpu
+   (alternatively pass msm.vram=48m on the kernel command line).
+
+NOTE: Do NOT submit this patch upstream; submit patch 0013 upstream and
+use Mesa >= 26.2 (with MR !41702) + kernel cmdline msm.vram=48m instead.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 465a4cd14..c8e3d42c7 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -317,7 +317,8 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_file_private *ctx,
+ 
+ 	switch (param) {
+ 	case MSM_PARAM_GPU_ID:
+-		*value = adreno_gpu->info->revn;
++		/* Mesa < 26.2 Freedreno lacks GPUId(225), which is 100% identical to 220 (MR !41702) */
++		*value = adreno_is_a225(adreno_gpu) ? 220 : adreno_gpu->info->revn;
+ 		return 0;
+ 	case MSM_PARAM_GMEM_SIZE:
+ 		*value = adreno_gpu->info->gmem;
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 8c13b0870..d87efe907 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -47,7 +47,7 @@
+ 
+ static void msm_deinit_vram(struct drm_device *ddev);
+ 
+-static char *vram = "16m";
++static char *vram = "48m";
+ MODULE_PARM_DESC(vram, "Configure VRAM size (for devices without IOMMU/GPUMMU)");
+ module_param(vram, charp, 0);
+ 

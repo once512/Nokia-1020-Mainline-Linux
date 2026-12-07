@@ -1,0 +1,131 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 13/19] drm/msm/a2xx: Add Adreno 225 (0x02020506), guard GPUMMU invalidate with runtime PM, keep MDP4 VRAM
+
+Enable Qualcomm Adreno 225 3D GPU (MSM8960v3, chip_id 0x02020506) in
+mainline drm/msm and fix two real hardware bugs exposed when bringing up
+Adreno 2xx alongside an IOMMU-less MDP4 display pipeline:
+
+1. a2xx_catalog.c: Register Adreno 225 (chip_id 0x02020506, revn 225,
+   ADRENO_2XX_GEN2, 512 KiB GMEM, qcom/a225_pfp.fw + qcom/a225_pm4.fw)
+   and declare MODULE_FIRMWARE() entries.
+2. a2xx_gpummu.c: Guard REG_A2XX_MH_MMU_INVALIDATE writes inside
+   a2xx_gpummu_map() / a2xx_gpummu_unmap() with
+  pm_runtime_get_if_in_use().
+   Without this, mapping/unmapping GEM buffers before hw_init or while
+   the GPU is runtime-suspended triggers unclocked AHB register writes
+   and bus aborts (a2xx_hw_init() already invalidates the full MMU on
+  wake).
+3. msm_drv.c: Preserve the VRAM carveout in msm_init_vram() when the
+   display controller itself is not IOMMU-mapped (e.g. MDP4 without
+   IOMMU paired with an Adreno 2xx GPU that uses its internal GPUMMU).
+
+Verified on Nokia Lumia 1020 RM-875 (MSM8960 + Adreno 225 0x02020506)
+running Sway (WLR_RENDERER=gles2), es2gears_wayland, and mpv --vo=gpu
+(0 dropped frames, 0 vblank timeouts, 0 ENOSPC errors).
+
+Upstream candidate (TOP PRIORITY): dri-devel / freedreno.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a2xx_catalog.c b/drivers/gpu/drm/msm/adreno/a2xx_catalog.c
+index 9ddb7b31f..203e40e49 100644
+--- a/drivers/gpu/drm/msm/adreno/a2xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a2xx_catalog.c
+@@ -42,10 +42,24 @@ static const struct adreno_info a2xx_gpus[] = {
+ 		.gmem  = SZ_512K,
+ 		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
+ 		.init  = a2xx_gpu_init,
++	}, {
++		/* MSM8960v3 Adreno 225 (verified on Nokia Lumia 1020 RM-875: 0x02020506) */
++		.chip_ids = ADRENO_CHIP_IDS(0x02020506),
++		.family = ADRENO_2XX_GEN2,
++		.revn  = 225,
++		.fw = {
++			[ADRENO_FW_PM4] = "a225_pm4.fw",
++			[ADRENO_FW_PFP] = "a225_pfp.fw",
++		},
++		.gmem  = SZ_512K,
++		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
++		.init  = a2xx_gpu_init,
+ 	}
+ };
+ DECLARE_ADRENO_GPULIST(a2xx);
+ 
++MODULE_FIRMWARE("qcom/a225_pfp.fw");
++MODULE_FIRMWARE("qcom/a225_pm4.fw");
+ MODULE_FIRMWARE("qcom/leia_pfp_470.fw");
+ MODULE_FIRMWARE("qcom/leia_pm4_470.fw");
+ MODULE_FIRMWARE("qcom/yamato_pfp.fw");
+diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpummu.c b/drivers/gpu/drm/msm/adreno/a2xx_gpummu.c
+index 39641551e..cb0aadb9e 100644
+--- a/drivers/gpu/drm/msm/adreno/a2xx_gpummu.c
++++ b/drivers/gpu/drm/msm/adreno/a2xx_gpummu.c
+@@ -2,6 +2,7 @@
+ /* Copyright (c) 2018 The Linux Foundation. All rights reserved. */
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/pm_runtime.h>
+ 
+ #include "msm_drv.h"
+ #include "msm_mmu.h"
+@@ -28,6 +29,23 @@ static void a2xx_gpummu_detach(struct msm_mmu *mmu)
+ {
+ }
+ 
++static void a2xx_gpummu_invalidate(struct a2xx_gpummu *gpummu)
++{
++	struct device *dev = &gpummu->gpu->pdev->dev;
++
++	/*
++	 * Avoid touching GPU AHB registers before hw_init or while runtime
++	 * suspended (a2xx_hw_init() always invalidates the entire MMU on wake).
++	 */
++	if (pm_runtime_get_if_in_use(dev) > 0) {
++		gpu_write(gpummu->gpu, REG_A2XX_MH_MMU_INVALIDATE,
++			A2XX_MH_MMU_INVALIDATE_INVALIDATE_ALL |
++			A2XX_MH_MMU_INVALIDATE_INVALIDATE_TC);
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_put_autosuspend(dev);
++	}
++}
++
+ static int a2xx_gpummu_map(struct msm_mmu *mmu, uint64_t iova,
+ 		struct sg_table *sgt, size_t len, int prot)
+ {
+@@ -50,9 +68,7 @@ static int a2xx_gpummu_map(struct msm_mmu *mmu, uint64_t iova,
+ 	}
+ 
+ 	/* we can improve by deferring flush for multiple map() */
+-	gpu_write(gpummu->gpu, REG_A2XX_MH_MMU_INVALIDATE,
+-		A2XX_MH_MMU_INVALIDATE_INVALIDATE_ALL |
+-		A2XX_MH_MMU_INVALIDATE_INVALIDATE_TC);
++	a2xx_gpummu_invalidate(gpummu);
+ 	return 0;
+ }
+ 
+@@ -65,9 +81,7 @@ static int a2xx_gpummu_unmap(struct msm_mmu *mmu, uint64_t iova, size_t len)
+ 	for (i = 0; i < len / GPUMMU_PAGE_SIZE; i++, idx++)
+                 gpummu->table[idx] = 0;
+ 
+-	gpu_write(gpummu->gpu, REG_A2XX_MH_MMU_INVALIDATE,
+-		A2XX_MH_MMU_INVALIDATE_INVALIDATE_ALL |
+-		A2XX_MH_MMU_INVALIDATE_INVALIDATE_TC);
++	a2xx_gpummu_invalidate(gpummu);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+index 8c13b0870..d87efe907 100644
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -160,7 +160,9 @@ static int msm_init_vram(struct drm_device *dev)
+ 		 * Grab the entire DMA chunk carved out in early startup in
+ 		 * mach-msm:
+ 		 */
+-	} else if (!msm_use_mmu(dev)) {
++	} else if (!msm_use_mmu(dev) ||
++		   (!device_iommu_mapped(dev->dev) &&
++		    !device_iommu_mapped(dev->dev->parent))) {
+ 		DRM_INFO("using %s VRAM carveout\n", vram);
+ 		size = memparse(vram, NULL);
+ 	}

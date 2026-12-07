@@ -1,0 +1,642 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 11/19] drm/msm/mdp4: Support MSM8960 DSI command mode, 28nm_8960 PHY fixes, and IRQ lock fix
+
+Enable full mainline KMS/DRM support on MSM8960 MDP4 + MIPI DSI0
+Command Mode panels (768x1280 Samsung Tanya AMOLED on Nokia Lumia 1020):
+
+- mdp4_irq.c: Fix spinlock/irqsave deadlock when MDP4 vblank/done IRQs
+  fire concurrently with register updates.
+- mdp4_dsi_encoder.c / mdp4_crtc.c / mdp4_plane.c / mdp4_kms.c: Complete
+  INTF_DSI_CMD configuration, OVLP0_KICK (0x04) command-mode refresh,
+  needs_dirtyfb flagging, and clock gating fixes.
+- dsi_host.c / dsi_phy.c / dsi_phy_28nm_8960.c: Fix PLL recalc_rate when
+  disabled, clear stale PLL_CTRL_2/3/9 bits before ORing, restore_state
+  handling, and PHY_LDO_CTRL programming.
+- msm_fbdev.c: Mark framebuffer with FBINFO_VIRTFB for command-mode dirty
+  damage tracking.
+
+Upstream candidate (split per component): dri-devel / freedreno.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
+index b8610aa80..30e25f9bd 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
+@@ -21,6 +21,7 @@ struct mdp4_crtc {
+ 	int ovlp;
+ 	enum mdp4_dma dma;
+ 	bool enabled;
++	bool cmd_mode;
+ 
+ 	/* which mixer/encoder we route output to: */
+ 	int mixer;
+@@ -273,6 +274,9 @@ static void mdp4_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	mdp_irq_unregister(&mdp4_kms->base, &mdp4_crtc->err);
+ 	mdp4_disable(mdp4_kms);
+ 
++	/* Ensure any stale pending flip event does not stall shutdown */
++	complete_flip(crtc, NULL);
++
+ 	if (crtc->state->event && !crtc->state->active) {
+ 		WARN_ON(mdp4_crtc->event);
+ 		spin_lock_irqsave(&mdp4_kms->dev->event_lock, flags);
+@@ -339,6 +343,11 @@ static void mdp4_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	crtc->state->event = NULL;
+ 	spin_unlock_irqrestore(&dev->event_lock, flags);
+ 
++	if (!crtc->state->active) {
++		complete_flip(crtc, NULL);
++		return;
++	}
++
+ 	blend_setup(crtc);
+ 	crtc_flush(crtc);
+ 	request_pending(crtc, PENDING_FLIP);
+@@ -535,11 +544,25 @@ static void mdp4_crtc_wait_for_flush_done(struct drm_crtc *crtc)
+ 		return;
+ 
+ 	ret = wait_event_timeout(dev->vblank[drm_crtc_index(crtc)].queue,
+-		!(mdp4_read(mdp4_kms, REG_MDP4_OVERLAY_FLUSH) &
+-			mdp4_crtc->flushed_mask),
++		mdp4_crtc->cmd_mode ?
++			!(atomic_read(&mdp4_crtc->pending) & PENDING_FLIP) :
++			!(mdp4_read(mdp4_kms, REG_MDP4_OVERLAY_FLUSH) &
++				mdp4_crtc->flushed_mask),
+ 		msecs_to_jiffies(50));
+-	if (ret <= 0)
+-		dev_warn(dev->dev, "vblank time out, crtc=%d\n", mdp4_crtc->id);
++	if (ret <= 0) {
++		dev_warn_ratelimited(dev->dev,
++			 "vblank time out, crtc=%d flush=%08x/%08x disp=%08x intr=%08x/%08x\n",
++			 mdp4_crtc->id,
++			 mdp4_read(mdp4_kms, REG_MDP4_OVERLAY_FLUSH),
++			 mdp4_crtc->flushed_mask,
++			 mdp4_read(mdp4_kms, REG_MDP4_DISP_STATUS),
++			 mdp4_read(mdp4_kms, REG_MDP4_INTR_STATUS),
++			 mdp4_read(mdp4_kms, REG_MDP4_INTR_ENABLE));
++		if (mdp4_crtc->cmd_mode &&
++		    (atomic_fetch_and(~PENDING_FLIP, &mdp4_crtc->pending) &
++		     PENDING_FLIP))
++			complete_flip(crtc, NULL);
++	}
+ 
+ 	mdp4_crtc->flushed_mask = 0;
+ 
+@@ -602,6 +625,39 @@ void mdp4_crtc_set_intf(struct drm_crtc *crtc, enum mdp4_intf intf, int mixer)
+ 	mdp4_write(mdp4_kms, REG_MDP4_DISP_INTF_SEL, intf_sel);
+ }
+ 
++void mdp4_crtc_set_cmd_mode(struct drm_crtc *crtc, bool cmd_mode)
++{
++	struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
++
++	mdp4_crtc->cmd_mode = cmd_mode;
++	if (cmd_mode && mdp4_crtc->dma == DMA_P)
++		mdp4_crtc->vblank.irqmask = MDP4_IRQ_OVERLAY0_DONE |
++					    MDP4_IRQ_DMA_P_DONE;
++	else
++		mdp4_crtc->vblank.irqmask = dma2irq(mdp4_crtc->dma);
++}
++
++bool mdp4_crtc_is_cmd_mode(struct drm_crtc *crtc)
++{
++	return to_mdp4_crtc(crtc)->cmd_mode;
++}
++
++void mdp4_crtc_kick_cmd_mode(struct drm_crtc *crtc)
++{
++	struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
++	struct mdp4_kms *mdp4_kms = get_kms(crtc);
++
++	crtc_flush(crtc);
++	wmb();
++	if (mdp4_crtc->ovlp == 0)
++		mdp4_write(mdp4_kms, REG_MDP4_OVLP0_KICK, 1);
++	else if (mdp4_crtc->ovlp == 1)
++		mdp4_write(mdp4_kms, REG_MDP4_OVLP1_KICK, 1);
++	else
++		mdp4_write(mdp4_kms, REG_MDP4_DMA_P_KICK, 1);
++	wmb();
++}
++
+ void mdp4_crtc_wait_for_commit_done(struct drm_crtc *crtc)
+ {
+ 	/* wait_for_flush_done is the only case for now.
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c
+index 74dafe710..9c5af5fc8 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_dsi_encoder.c
+@@ -26,6 +26,13 @@ static struct mdp4_kms *get_kms(struct drm_encoder *encoder)
+ 	return to_mdp4_kms(to_mdp_kms(priv->kms));
+ }
+ 
++static bool mdp4_dsi_is_cmd_mode(struct drm_encoder *encoder)
++{
++	struct msm_drm_private *priv = encoder->dev->dev_private;
++
++	return priv->dsi[0] && msm_dsi_is_cmd_mode(priv->dsi[0]);
++}
++
+ static void mdp4_dsi_encoder_mode_set(struct drm_encoder *encoder,
+ 				      struct drm_display_mode *mode,
+ 				      struct drm_display_mode *adjusted_mode)
+@@ -39,6 +46,9 @@ static void mdp4_dsi_encoder_mode_set(struct drm_encoder *encoder,
+ 
+ 	DBG("set mode: " DRM_MODE_FMT, DRM_MODE_ARG(mode));
+ 
++	if (mdp4_dsi_is_cmd_mode(encoder))
++		return;
++
+ 	ctrl_pol = 0;
+ 	if (mode->flags & DRM_MODE_FLAG_NHSYNC)
+ 		ctrl_pol |= MDP4_DSI_CTRL_POLARITY_HSYNC_LOW;
+@@ -88,17 +98,19 @@ static void mdp4_dsi_encoder_disable(struct drm_encoder *encoder)
+ 	if (!mdp4_dsi_encoder->enabled)
+ 		return;
+ 
+-	mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 0);
++	if (!mdp4_dsi_is_cmd_mode(encoder)) {
++		mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 0);
+ 
+-	/*
+-	 * Wait for a vsync so we know the ENABLE=0 latched before
+-	 * the (connector) source of the vsync's gets disabled,
+-	 * otherwise we end up in a funny state if we re-enable
+-	 * before the disable latches, which results that some of
+-	 * the settings changes for the new modeset (like new
+-	 * scanout buffer) don't latch properly..
+-	 */
+-	mdp_irq_wait(&mdp4_kms->base, MDP4_IRQ_PRIMARY_VSYNC);
++		/*
++		 * Wait for a vsync so we know the ENABLE=0 latched before
++		 * the (connector) source of the vsync's gets disabled,
++		 * otherwise we end up in a funny state if we re-enable
++		 * before the disable latches, which results that some of
++		 * the settings changes for the new modeset (like new
++		 * scanout buffer) don't latch properly..
++		 */
++		mdp_irq_wait(&mdp4_kms->base, MDP4_IRQ_PRIMARY_VSYNC);
++	}
+ 
+ 	mdp4_dsi_encoder->enabled = false;
+ }
+@@ -107,22 +119,38 @@ static void mdp4_dsi_encoder_enable(struct drm_encoder *encoder)
+ {
+ 	struct mdp4_dsi_encoder *mdp4_dsi_encoder = to_mdp4_dsi_encoder(encoder);
+ 	struct mdp4_kms *mdp4_kms = get_kms(encoder);
++	bool is_cmd = mdp4_dsi_is_cmd_mode(encoder);
+ 
+ 	if (mdp4_dsi_encoder->enabled)
+ 		return;
+ 
+-	mdp4_crtc_set_config(encoder->crtc,
+-			MDP4_DMA_CONFIG_PACK_ALIGN_MSB |
+-			MDP4_DMA_CONFIG_DEFLKR_EN |
+-			MDP4_DMA_CONFIG_DITHER_EN |
+-			MDP4_DMA_CONFIG_R_BPC(BPC8) |
+-			MDP4_DMA_CONFIG_G_BPC(BPC8) |
+-			MDP4_DMA_CONFIG_B_BPC(BPC8) |
+-			MDP4_DMA_CONFIG_PACK(0x21));
+-
+-	mdp4_crtc_set_intf(encoder->crtc, INTF_DSI_VIDEO, 0);
+-
+-	mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 1);
++	if (is_cmd) {
++		/*
++		 * Bit 26 selects DSI Command Mode output on MDP4 DMA_P
++		 * (matches live UEFI RM-875 silicon value 0x0400213F).
++		 */
++		mdp4_crtc_set_config(encoder->crtc,
++				BIT(26) |
++				MDP4_DMA_CONFIG_R_BPC(BPC8) |
++				MDP4_DMA_CONFIG_G_BPC(BPC8) |
++				MDP4_DMA_CONFIG_B_BPC(BPC8) |
++				MDP4_DMA_CONFIG_PACK(0x21));
++
++		mdp4_crtc_set_intf(encoder->crtc, INTF_DSI_CMD, 0);
++	} else {
++		mdp4_crtc_set_config(encoder->crtc,
++				MDP4_DMA_CONFIG_PACK_ALIGN_MSB |
++				MDP4_DMA_CONFIG_DEFLKR_EN |
++				MDP4_DMA_CONFIG_DITHER_EN |
++				MDP4_DMA_CONFIG_R_BPC(BPC8) |
++				MDP4_DMA_CONFIG_G_BPC(BPC8) |
++				MDP4_DMA_CONFIG_B_BPC(BPC8) |
++				MDP4_DMA_CONFIG_PACK(0x21));
++
++		mdp4_crtc_set_intf(encoder->crtc, INTF_DSI_VIDEO, 0);
++
++		mdp4_write(mdp4_kms, REG_MDP4_DSI_ENABLE, 1);
++	}
+ 
+ 	mdp4_dsi_encoder->enabled = true;
+ }
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_irq.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_irq.c
+index ddcdd5e87..e3c556377 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_irq.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_irq.c
+@@ -51,7 +51,9 @@ int mdp4_irq_postinstall(struct msm_kms *kms)
+ 	error_handler->irqmask = MDP4_IRQ_PRIMARY_INTF_UDERRUN |
+ 			MDP4_IRQ_EXTERNAL_INTF_UDERRUN;
+ 
++	mdp4_enable(mdp4_kms);
+ 	mdp_irq_register(mdp_kms, error_handler);
++	mdp4_disable(mdp4_kms);
+ 
+ 	return 0;
+ }
+@@ -89,22 +91,21 @@ irqreturn_t mdp4_irq(struct msm_kms *kms)
+ 
+ int mdp4_enable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
+ {
+-	struct mdp4_kms *mdp4_kms = to_mdp4_kms(to_mdp_kms(kms));
+-
+-	mdp4_enable(mdp4_kms);
++	/*
++	 * Called under drm_device->vbl_lock (IRQs disabled) and from timer
++	 * softirq context; must never call sleeping clk_prepare_enable()
++	 * via mdp4_enable(). MDP4 clocks are already kept enabled for the
++	 * active CRTC/KMS lifetime.
++	 */
+ 	mdp_update_vblank_mask(to_mdp_kms(kms),
+ 			mdp4_crtc_vblank(crtc), true);
+-	mdp4_disable(mdp4_kms);
+ 
+ 	return 0;
+ }
+ 
+ void mdp4_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc)
+ {
+-	struct mdp4_kms *mdp4_kms = to_mdp4_kms(to_mdp_kms(kms));
+-
+-	mdp4_enable(mdp4_kms);
++	/* Called under vbl_lock / vblank_disable_fn timer softirq; must be atomic. */
+ 	mdp_update_vblank_mask(to_mdp_kms(kms),
+ 			mdp4_crtc_vblank(crtc), false);
+-	mdp4_disable(mdp4_kms);
+ }
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c
+index 6e4e74f9d..8d9cdb01d 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.c
+@@ -13,6 +13,10 @@
+ #include "msm_mmu.h"
+ #include "mdp4_kms.h"
+ 
++static unsigned long mdp4_max_clk = 200000000;
++module_param(mdp4_max_clk, ulong, 0644);
++MODULE_PARM_DESC(mdp4_max_clk, "MDP4 core/lut clock rate in Hz (default 200000000 on PLL2)");
++
+ static int mdp4_hw_init(struct msm_kms *kms)
+ {
+ 	struct mdp4_kms *mdp4_kms = to_mdp4_kms(to_mdp_kms(kms));
+@@ -21,6 +25,25 @@ static int mdp4_hw_init(struct msm_kms *kms)
+ 	unsigned long clk;
+ 
+ 	pm_runtime_get_sync(dev->dev);
++	mdp4_enable(mdp4_kms);
++
++	/*
++	 * Stop any bootloader-configured DSI Command Mode hardware auto-refresh
++	 * and tear-check before modeset, then wait for any in-flight frame to
++	 * finish draining so MDP4 does not flood DSI0 FIFOs during panel init.
++	 */
++	mdp4_write(mdp4_kms, 0x0014c, 0); /* MDP_AUTOREFRESH_CONFIG_P */
++	mdp4_write(mdp4_kms, 0x00118, 0); /* MDP_TEAR_CHECK_EN */
++	mdp4_write(mdp4_kms, 0x00100, 0); /* MDP_SYNC_CONFIG_0 */
++	{
++		int wait_ms;
++
++		for (wait_ms = 0; wait_ms < 30; wait_ms++) {
++			if (!mdp4_read(mdp4_kms, REG_MDP4_DISP_STATUS))
++				break;
++			msleep(1);
++		}
++	}
+ 
+ 	if (mdp4_kms->rev > 1) {
+ 		mdp4_write(mdp4_kms, REG_MDP4_CS_CONTROLLER0, 0x0707ffff);
+@@ -67,6 +90,7 @@ static int mdp4_hw_init(struct msm_kms *kms)
+ 	if (mdp4_kms->rev > 1)
+ 		mdp4_write(mdp4_kms, REG_MDP4_RESET_STATUS, 1);
+ 
++	mdp4_disable(mdp4_kms);
+ 	pm_runtime_put_sync(dev->dev);
+ 
+ 	return 0;
+@@ -86,7 +110,14 @@ static void mdp4_disable_commit(struct msm_kms *kms)
+ 
+ static void mdp4_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
+ {
+-	/* TODO */
++	struct mdp4_kms *mdp4_kms = to_mdp4_kms(to_mdp_kms(kms));
++	struct drm_crtc *crtc;
++
++	for_each_crtc_mask(mdp4_kms->dev, crtc, crtc_mask) {
++		if (crtc->state && crtc->state->active &&
++		    mdp4_crtc_is_cmd_mode(crtc))
++			mdp4_crtc_kick_cmd_mode(crtc);
++	}
+ }
+ 
+ static void mdp4_wait_flush(struct msm_kms *kms, unsigned crtc_mask)
+@@ -134,6 +165,7 @@ static void mdp4_destroy(struct msm_kms *kms)
+ 	if (mdp4_kms->rpm_enabled)
+ 		pm_runtime_disable(dev);
+ 
++	mdp4_disable(mdp4_kms);
+ 	mdp_kms_destroy(&mdp4_kms->base);
+ }
+ 
+@@ -266,6 +298,15 @@ static int mdp4_modeset_init_intf(struct mdp4_kms *mdp4_kms,
+ 			return ret;
+ 		}
+ 
++		if (msm_dsi_is_cmd_mode(priv->dsi[dsi_id])) {
++			struct drm_crtc *crtc;
++
++			drm_for_each_crtc(crtc, dev) {
++				if (drm_crtc_mask(crtc) & encoder->possible_crtcs)
++					mdp4_crtc_set_cmd_mode(crtc, true);
++			}
++		}
++
+ 		break;
+ 	default:
+ 		DRM_DEV_ERROR(dev->dev, "Invalid or unsupported interface\n");
+@@ -385,8 +426,7 @@ static int mdp4_kms_init(struct drm_device *dev)
+ 	u32 major, minor;
+ 	unsigned long max_clk;
+ 
+-	/* TODO: Chips that aren't apq8064 have a 200 Mhz max_clk */
+-	max_clk = 266667000;
++	max_clk = mdp4_max_clk;
+ 
+ 	ret = mdp_kms_init(&mdp4_kms->base, &kms_funcs);
+ 	if (ret) {
+@@ -406,8 +446,13 @@ static int mdp4_kms_init(struct drm_device *dev)
+ 		}
+ 	}
+ 
++	DRM_DEV_INFO(dev->dev, "mdp4: setting core_clk to %lu\n", max_clk);
+ 	clk_set_rate(mdp4_kms->clk, max_clk);
+ 
++	/* Keep a baseline clock refcount alive while KMS is active so IRQ/MMIO never stall */
++	mdp4_enable(mdp4_kms);
++
++	DRM_DEV_INFO(dev->dev, "mdp4: reading hw revision\n");
+ 	read_mdp_hw_revision(mdp4_kms, &major, &minor);
+ 
+ 	if (major != 4) {
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h
+index 94b1ba927..d3034f51a 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_kms.h
+@@ -183,6 +183,9 @@ struct drm_plane *mdp4_plane_init(struct drm_device *dev,
+ uint32_t mdp4_crtc_vblank(struct drm_crtc *crtc);
+ void mdp4_crtc_set_config(struct drm_crtc *crtc, uint32_t config);
+ void mdp4_crtc_set_intf(struct drm_crtc *crtc, enum mdp4_intf intf, int mixer);
++void mdp4_crtc_set_cmd_mode(struct drm_crtc *crtc, bool cmd_mode);
++bool mdp4_crtc_is_cmd_mode(struct drm_crtc *crtc);
++void mdp4_crtc_kick_cmd_mode(struct drm_crtc *crtc);
+ void mdp4_crtc_wait_for_commit_done(struct drm_crtc *crtc);
+ struct drm_crtc *mdp4_crtc_init(struct drm_device *dev,
+ 		struct drm_plane *plane, int id, int ovlp_id,
+diff --git a/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c b/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c
+index 3fefb2088..dcf4a68ad 100644
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_plane.c
+@@ -81,13 +81,15 @@ static int mdp4_plane_prepare_fb(struct drm_plane *plane,
+ {
+ 	struct msm_drm_private *priv = plane->dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
++	bool needs_dirtyfb = new_state->crtc &&
++			     mdp4_crtc_is_cmd_mode(new_state->crtc);
+ 
+ 	if (!new_state->fb)
+ 		return 0;
+ 
+ 	drm_gem_plane_helper_prepare_fb(plane, new_state);
+ 
+-	return msm_framebuffer_prepare(new_state->fb, kms->aspace, false);
++	return msm_framebuffer_prepare(new_state->fb, kms->aspace, needs_dirtyfb);
+ }
+ 
+ static void mdp4_plane_cleanup_fb(struct drm_plane *plane,
+@@ -97,12 +99,14 @@ static void mdp4_plane_cleanup_fb(struct drm_plane *plane,
+ 	struct mdp4_kms *mdp4_kms = get_kms(plane);
+ 	struct msm_kms *kms = &mdp4_kms->base.base;
+ 	struct drm_framebuffer *fb = old_state->fb;
++	bool needed_dirtyfb = old_state->crtc &&
++			      mdp4_crtc_is_cmd_mode(old_state->crtc);
+ 
+ 	if (!fb)
+ 		return;
+ 
+ 	DBG("%s: cleanup: FB[%u]", mdp4_plane->name, fb->base.id);
+-	msm_framebuffer_cleanup(fb, kms->aspace, false);
++	msm_framebuffer_cleanup(fb, kms->aspace, needed_dirtyfb);
+ }
+ 
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index a98d24b7c..45b06e0ed 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -761,6 +761,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 		/* Do not swap RGB colors */
+ 		data = DSI_CMD_CFG0_RGB_SWAP(SWAP_RGB);
+ 		data |= DSI_CMD_CFG0_DST_FORMAT(dsi_get_cmd_fmt(mipi_fmt));
++		if (cfg_hnd->major == MSM_DSI_VER_MAJOR_V2)
++			data |= DSI_CMD_CFG0_INTERLEAVE_MAX(1);
+ 		dsi_write(msm_host, REG_DSI_CMD_CFG0, data);
+ 
+ 		data = DSI_CMD_CFG1_WR_MEM_START(MIPI_DCS_WRITE_MEMORY_START) |
+@@ -788,8 +790,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 			DSI_CMD_DMA_CTRL_LOW_POWER);
+ 
+ 	data = 0;
+-	/* Always assume dedicated TE pin */
+-	data |= DSI_TRIG_CTRL_TE;
++	if (cfg_hnd->major == MSM_DSI_VER_MAJOR_6G)
++		data |= DSI_TRIG_CTRL_TE;
+ 	data |= DSI_TRIG_CTRL_MDP_TRIGGER(TRIGGER_NONE);
+ 	data |= DSI_TRIG_CTRL_DMA_TRIGGER(TRIGGER_SW);
+ 	data |= DSI_TRIG_CTRL_STREAM(msm_host->channel);
+@@ -2264,12 +2266,14 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
+ 	DBG("");
++	pm_runtime_get_sync(&msm_host->pdev->dev);
+ 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
+ 	/* Make sure fully reset */
+ 	wmb();
+ 	udelay(1000);
+ 	dsi_write(msm_host, REG_DSI_PHY_RESET, 0);
+ 	udelay(100);
++	pm_runtime_put(&msm_host->pdev->dev);
+ }
+ 
+ void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
+@@ -2380,8 +2384,6 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 	if (phy_shared_timings->byte_intf_clk_div_2)
+ 		msm_host->byte_intf_clk_rate /= 2;
+ 
+-	msm_dsi_sfpb_config(msm_host, true);
+-
+ 	ret = regulator_bulk_enable(msm_host->cfg_hnd->cfg->num_regulators,
+ 				    msm_host->supplies);
+ 	if (ret) {
+@@ -2391,6 +2393,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 	}
+ 
+ 	pm_runtime_get_sync(&msm_host->pdev->dev);
++	msm_dsi_sfpb_config(msm_host, true);
+ 	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+ 	if (!ret)
+ 		ret = cfg_hnd->ops->link_clk_enable(msm_host);
+@@ -2443,13 +2446,12 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
+ 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
+ 
+ 	cfg_hnd->ops->link_clk_disable(msm_host);
++	msm_dsi_sfpb_config(msm_host, false);
+ 	pm_runtime_put(&msm_host->pdev->dev);
+ 
+ 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
+ 			       msm_host->supplies);
+ 
+-	msm_dsi_sfpb_config(msm_host, false);
+-
+ 	DBG("-");
+ 
+ 	msm_host->power_on = false;
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+index dd58bc0a4..b61bf1d88 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy.c
+@@ -719,7 +719,12 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to register clk provider\n");
+ 
+-	dsi_phy_disable_resource(phy);
++	/*
++	 * Keep ahb_clk enabled when exposing PLL clocks on 28nm 8960 PHY so
++	 * CCF recalc_rate/set_rate/debugfs never read PLL MMIO with AHB gated.
++	 */
++	if (phy->cfg != &dsi_phy_28nm_8960_cfgs)
++		dsi_phy_disable_resource(phy);
+ 
+ 	platform_set_drvdata(pdev, phy);
+ 
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c
+index 5311ab7f3..ed5cf0f37 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm_8960.c
+@@ -106,13 +106,13 @@ static int dsi_pll_28nm_clk_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	writel(fb_divider & 0xff, base + REG_DSI_28nm_8960_PHY_PLL_CTRL_1);
+ 
+ 	val = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_2);
+-
++	val &= ~0x07;
+ 	val |= (fb_divider >> 8) & 0x07;
+ 
+ 	writel(val, base + REG_DSI_28nm_8960_PHY_PLL_CTRL_2);
+ 
+ 	val = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_3);
+-
++	val &= ~0x3f;
+ 	val |= (VCO_PREF_DIV_RATIO - 1) & 0x3f;
+ 
+ 	writel(val, base + REG_DSI_28nm_8960_PHY_PLL_CTRL_3);
+@@ -140,28 +140,22 @@ static unsigned long dsi_pll_28nm_clk_recalc_rate(struct clk_hw *hw,
+ 	struct dsi_pll_28nm *pll_28nm = to_pll_28nm(hw);
+ 	void __iomem *base = pll_28nm->phy->pll_base;
+ 	unsigned long vco_rate;
+-	u32 status, fb_divider, temp, ref_divider;
++	u32 fb_divider, temp, ref_divider;
+ 
+ 	VERB("parent_rate=%lu", parent_rate);
+ 
+-	status = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_0);
++	fb_divider = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_1);
++	fb_divider &= 0xff;
++	temp = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_2) & 0x07;
++	fb_divider = (temp << 8) | fb_divider;
++	fb_divider += 1;
+ 
+-	if (status & DSI_28nm_8960_PHY_PLL_CTRL_0_ENABLE) {
+-		fb_divider = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_1);
+-		fb_divider &= 0xff;
+-		temp = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_2) & 0x07;
+-		fb_divider = (temp << 8) | fb_divider;
+-		fb_divider += 1;
++	ref_divider = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_3);
++	ref_divider &= 0x3f;
++	ref_divider += 1;
+ 
+-		ref_divider = readl(base + REG_DSI_28nm_8960_PHY_PLL_CTRL_3);
+-		ref_divider &= 0x3f;
+-		ref_divider += 1;
+-
+-		/* multiply by 2 */
+-		vco_rate = (parent_rate / ref_divider) * fb_divider * 2;
+-	} else {
+-		vco_rate = 0;
+-	}
++	/* multiply by 2 */
++	vco_rate = (parent_rate / ref_divider) * fb_divider * 2;
+ 
+ 	DBG("returning vco rate = %lu", vco_rate);
+ 
+@@ -199,6 +193,10 @@ static int dsi_pll_28nm_vco_prepare(struct clk_hw *hw)
+ 	val |= (bit_div - 1);
+ 	writel(val, base + REG_DSI_28nm_8960_PHY_PLL_CTRL_8);
+ 
++	/* Disable first in case bootloader left PLL running with old dividers */
++	writel(0x00, base + REG_DSI_28nm_8960_PHY_PLL_CTRL_0);
++	udelay(1);
++
+ 	/* enable the PLL */
+ 	writel(DSI_28nm_8960_PHY_PLL_CTRL_0_ENABLE,
+ 	       base + REG_DSI_28nm_8960_PHY_PLL_CTRL_0);
+@@ -319,6 +317,7 @@ static int clk_bytediv_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	factor = get_vco_mul_factor(rate);
+ 
+ 	val = readl(bytediv->reg);
++	val &= ~0xff;
+ 	val |= (factor - 1) & 0xff;
+ 	writel(val, bytediv->reg);
+ 
+@@ -358,6 +357,9 @@ static int dsi_28nm_pll_restore_state(struct msm_dsi_phy *phy)
+ 	void __iomem *base = pll_28nm->phy->pll_base;
+ 	int ret;
+ 
++	if (!cached_state->vco_rate)
++		return 0;
++
+ 	ret = dsi_pll_28nm_clk_set_rate(phy->vco_hw,
+ 					cached_state->vco_rate, 0);
+ 	if (ret) {
+@@ -585,7 +587,8 @@ static int dsi_28nm_phy_enable(struct msm_dsi_phy *phy,
+ 
+ 	dsi_28nm_phy_regulator_init(phy);
+ 
+-	writel(0x04, base + REG_DSI_28nm_8960_PHY_LDO_CTRL);
++	/* Match RM-875 UEFI PHY_LDO_CTRL (0x25) */
++	writel(0x25, base + REG_DSI_28nm_8960_PHY_LDO_CTRL);
+ 
+ 	/* strength control */
+ 	writel(0xff, base + REG_DSI_28nm_8960_PHY_STRENGTH_0);
+diff --git a/drivers/gpu/drm/msm/msm_fbdev.c b/drivers/gpu/drm/msm/msm_fbdev.c
+index 030bedac6..ae8b90798 100644
+--- a/drivers/gpu/drm/msm/msm_fbdev.c
++++ b/drivers/gpu/drm/msm/msm_fbdev.c
+@@ -119,6 +119,7 @@ static int msm_fbdev_create(struct drm_fb_helper *helper,
+ 	fbi->fbops = &msm_fb_ops;
+ 
+ 	drm_fb_helper_fill_info(fbi, helper, sizes);
++	fbi->flags |= FBINFO_VIRTFB;
+ 
+ 	fbi->screen_buffer = msm_gem_get_vaddr(bo);
+ 	if (IS_ERR(fbi->screen_buffer)) {

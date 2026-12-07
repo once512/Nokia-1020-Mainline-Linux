@@ -1,0 +1,125 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 10/19] usb: chipidea: msm: Reset MNCTR before XCVR rate change and vote Daytona bus clk
+
+Fix MSM8960 USB HS bring-up when handed over from UEFI and when RPM
+clock voting is enabled:
+
+1. Enable PLL8/H_CLK and clear MNCTR_RST cleanly before configuring
+   USB_HS1_XCVR_CLK.
+2. Acquire and vote on the optional "bus" clock (RPM_DAYTONA_FABRIC_CLK)
+   so the USB controller's interconnect stays clocked when RPM fabric
+   management is active.
+
+Upstream candidate: linux-usb / linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/usb/chipidea/ci_hdrc_msm.c b/drivers/usb/chipidea/ci_hdrc_msm.c
+index 1661639cd..242fc899f 100644
+--- a/drivers/usb/chipidea/ci_hdrc_msm.c
++++ b/drivers/usb/chipidea/ci_hdrc_msm.c
+@@ -38,6 +38,7 @@ struct ci_hdrc_msm {
+ 	struct clk *core_clk;
+ 	struct clk *iface_clk;
+ 	struct clk *fs_clk;
++	struct clk *bus_clk;
+ 	struct ci_hdrc_platform_data pdata;
+ 	struct reset_controller_dev rcdev;
+ 	bool secondary_phy;
+@@ -208,6 +209,10 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
+ 	if (IS_ERR(clk))
+ 		return PTR_ERR(clk);
+ 
++	ci->bus_clk = clk = devm_clk_get_optional(&pdev->dev, "bus");
++	if (IS_ERR(clk))
++		return PTR_ERR(clk);
++
+ 	ci->base = devm_platform_ioremap_resource(pdev, 1);
+ 	if (IS_ERR(ci->base))
+ 		return PTR_ERR(ci->base);
+@@ -220,23 +225,58 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = clk_prepare_enable(ci->fs_clk);
++	ret = clk_set_rate(ci->bus_clk, INT_MAX);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = clk_prepare_enable(ci->bus_clk);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(ci->fs_clk);
++	if (ret)
++		goto err_bus;
++
++	/*
++	 * Ensure GCC USB_HS1_XCVR_FS_CLK M/N counter is out of reset and clocked
++	 * cleanly after Windows Phone UEFI UsbConfigExitBootService handoff.
++	 */
++	{
++		void __iomem *gcc = ioremap(0x00900000, 0x4000);
++		if (gcc) {
++			u32 hclk = readl(gcc + 0x2900);
++			u32 md   = readl(gcc + 0x2908);
++			u32 ns   = readl(gcc + 0x290c);
++			u32 rst  = readl(gcc + 0x2910);
++			u32 halt = readl(gcc + 0x2fc8);
++			u32 p8m  = readl(gcc + 0x3140);
++			u32 p8s  = readl(gcc + 0x3158);
++			u32 p8v  = readl(gcc + 0x34c0);
++			dev_info(&pdev->dev,
++				 "GCC USB pre: hclk=%08x md=%08x ns=%08x rst=%08x halt=%08x pll8=%08x/%08x/%08x\n",
++				 hclk, md, ns, rst, halt, p8m, p8s, p8v);
++			/* Ensure PLL8 vote + clean 60MHz M/N config (M=5, N=32, dual-edge, PLL8) with MNCTR_RST=0 */
++			writel(p8v | BIT(8), gcc + 0x34c0);
++			udelay(50);
++			writel(0x000500df, gcc + 0x2908);
++			writel(0x00e40143, gcc + 0x290c);
++			iounmap(gcc);
++		}
++	}
++
+ 	reset_control_assert(reset);
+ 	usleep_range(10000, 12000);
+ 	reset_control_deassert(reset);
+ 
+ 	clk_disable_unprepare(ci->fs_clk);
+ 
+-	ret = clk_prepare_enable(ci->core_clk);
++	ret = clk_prepare_enable(ci->iface_clk);
+ 	if (ret)
+-		return ret;
++		goto err_bus;
+ 
+-	ret = clk_prepare_enable(ci->iface_clk);
++	ret = clk_prepare_enable(ci->core_clk);
+ 	if (ret)
+-		goto err_iface;
++		goto err_core;
+ 
+ 	ret = ci_hdrc_msm_mux_phy(ci, pdev);
+ 	if (ret)
+@@ -268,9 +308,11 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_mux:
+-	clk_disable_unprepare(ci->iface_clk);
+-err_iface:
+ 	clk_disable_unprepare(ci->core_clk);
++err_core:
++	clk_disable_unprepare(ci->iface_clk);
++err_bus:
++	clk_disable_unprepare(ci->bus_clk);
+ 	return ret;
+ }
+ 
+@@ -282,6 +324,7 @@ static void ci_hdrc_msm_remove(struct platform_device *pdev)
+ 	ci_hdrc_remove_device(ci->ci);
+ 	clk_disable_unprepare(ci->iface_clk);
+ 	clk_disable_unprepare(ci->core_clk);
++	clk_disable_unprepare(ci->bus_clk);
+ }
+ 
+ static const struct of_device_id msm_ci_dt_match[] = {

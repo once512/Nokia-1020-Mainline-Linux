@@ -1,0 +1,271 @@
+#!/bin/sh
+# Lumia 1020 (RM-875) USB Gadget (ConfigFS) Rescue & Persona Engine
+#
+# Modes:
+#   dev                     : CDC-ECM (172.16.42.1) + CDC-ACM (/dev/ttyACM0)  [PID 0x0104]
+#   dev_hid                 : ECM + ACM + USB Boot Keyboard + USB Mouse       [PID 0x0105]
+#   hid                     : Pure USB Boot Keyboard + USB Mouse (BIOS/UEFI)  [PID 0x0106]
+#   iso_pure <file> [ro|rw] : Pure USB CD-ROM/U-Disk (max BIOS/UEFI compat)   [PID 0x0107]
+#   iso_rescue <file> [ro|rw]: USB CD-ROM/U-Disk + Keyboard + Mouse Combo     [PID 0x0108]
+#   rndis [tether]          : Windows Driverless RNDIS Ethernet (+NAT opt.)   [PID 0x0109]
+#   mkimg <name> [size_mb]  : Create blank FAT32/raw U-Disk image in /srv/usb-isos
+#   status                  : Print current USB Gadget persona & state
+
+set -u
+
+G=/sys/kernel/config/usb_gadget/lumia1020
+ISO_DIR=/srv/usb-isos
+STATE_FILE=/run/lumia-usb-state
+UDC_NAME="$(ls /sys/class/udc 2>/dev/null | head -n1)"
+[ -z "$UDC_NAME" ] && UDC_NAME="ci_hdrc.0"
+
+MODE="${1:-status}"
+ARG2="${2:-}"
+ARG3="${3:-}"
+
+mkdir -p "$ISO_DIR"
+
+ensure_hid_mod() {
+    if [ ! -d /sys/module/usb_f_hid ] && [ -f /lib/modules/lumia/usb_f_hid.ko ]; then
+        insmod /lib/modules/lumia/usb_f_hid.ko 2>/dev/null || true
+    fi
+}
+
+print_status() {
+    local udc_st="unknown"
+    [ -f "/sys/class/udc/$UDC_NAME/state" ] && udc_st="$(cat "/sys/class/udc/$UDC_NAME/state" 2>/dev/null)"
+    local active="dev"
+    local img=""
+    if [ -f "$STATE_FILE" ]; then
+        active="$(sed -n '1p' "$STATE_FILE")"
+        img="$(sed -n '2p' "$STATE_FILE")"
+    fi
+    local funcs=""
+    for f in "$G"/configs/c.1/*; do
+        [ -L "$f" ] && funcs="$funcs $(basename "$f")"
+    done
+    local hids=""
+    [ -c /dev/hidg0 ] && hids="$hids /dev/hidg0"
+    [ -c /dev/hidg1 ] && hids="$hids /dev/hidg1"
+    echo "MODE=$active"
+    echo "IMG=$img"
+    echo "UDC_STATE=$udc_st"
+    echo "FUNCS=${funcs# }"
+    echo "HIDS=${hids# }"
+}
+
+if [ "$MODE" = "status" ]; then
+    print_status
+    exit 0
+fi
+
+if [ "$MODE" = "mkimg" ]; then
+    NAME="${ARG2:-lumia_udisk.img}"
+    SIZE_MB="${ARG3:-32}"
+    case "$NAME" in
+        *.img) ;;
+        *) NAME="${NAME}.img" ;;
+    esac
+    DST="$ISO_DIR/$NAME"
+    dd if=/dev/zero of="$DST" bs=1M count="$SIZE_MB" 2>/dev/null || exit 1
+    if command -v mkfs.vfat >/dev/null 2>&1; then
+        mkfs.vfat -n LUMIA_USB "$DST" >/dev/null 2>&1 || true
+    elif command -v busybox >/dev/null 2>&1 && busybox mkfs.vfat --help >/dev/null 2>&1; then
+        busybox mkfs.vfat -n LUMIA_USB "$DST" >/dev/null 2>&1 || true
+    fi
+    sync
+    echo "CREATED=$DST (${SIZE_MB}MB)"
+    exit 0
+fi
+
+# Validate image path before disconnecting UDC
+if [ "$MODE" = "iso_pure" ] || [ "$MODE" = "iso_rescue" ]; then
+    if [ -z "$ARG2" ]; then
+        echo "ERR: missing image path" >&2
+        exit 1
+    fi
+    if [ -f "$ARG2" ]; then
+        IMG_PATH="$ARG2"
+    elif [ -f "$ISO_DIR/$ARG2" ]; then
+        IMG_PATH="$ISO_DIR/$ARG2"
+    else
+        echo "ERR: image not found: $ARG2" >&2
+        exit 1
+    fi
+fi
+
+# 1. Cleanly detach UDC and clear old config links & functions
+echo "" > "$G/UDC" 2>/dev/null || true
+sleep 0.25
+
+# Clear OS descriptors if previously enabled
+echo 0 > "$G/os_desc/use" 2>/dev/null || true
+rm -f "$G/os_desc/c.1" 2>/dev/null || true
+
+# Unlink all functions from c.1
+for link in "$G"/configs/c.1/*; do
+    [ -L "$link" ] && rm -f "$link" 2>/dev/null || true
+done
+
+# Remove removable functions so descriptor attributes can be cleanly rewritten
+for fn in mass_storage.usb0 hid.kbd hid.mouse rndis.usb0 ecm.usb0 acm.GS0; do
+    if [ -d "$G/functions/$fn" ]; then
+        # Clear mass_storage backing file before rmdir
+        [ -f "$G/functions/$fn/lun.0/file" ] && echo "" > "$G/functions/$fn/lun.0/file" 2>/dev/null || true
+        rmdir "$G/functions/$fn" 2>/dev/null || true
+    fi
+done
+
+add_ecm() {
+    mkdir -p "$G/functions/ecm.usb0"
+    echo "02:10:20:89:60:01" > "$G/functions/ecm.usb0/dev_addr"
+    echo "02:10:20:89:60:02" > "$G/functions/ecm.usb0/host_addr"
+    ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/ecm.usb0"
+}
+
+add_acm() {
+    mkdir -p "$G/functions/acm.GS0"
+    ln -s "$G/functions/acm.GS0" "$G/configs/c.1/acm.GS0"
+}
+
+add_hid_kbd() {
+    ensure_hid_mod
+    mkdir -p "$G/functions/hid.kbd"
+    echo 1 > "$G/functions/hid.kbd/protocol"       # Boot Keyboard
+    echo 1 > "$G/functions/hid.kbd/subclass"       # Boot Interface Subclass
+    echo 8 > "$G/functions/hid.kbd/report_length"
+    echo 1 > "$G/functions/hid.kbd/no_out_endpoint" 2>/dev/null || true
+    # Standard 63-byte USB HID 1.11 Boot Keyboard Descriptor
+    printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x05\x75\x01\x05\x08\x19\x01\x29\x05\x91\x02\x95\x01\x75\x03\x91\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' \
+        > "$G/functions/hid.kbd/report_desc"
+    ln -s "$G/functions/hid.kbd" "$G/configs/c.1/hid.kbd"
+}
+
+add_hid_mouse() {
+    ensure_hid_mod
+    mkdir -p "$G/functions/hid.mouse"
+    echo 2 > "$G/functions/hid.mouse/protocol"     # Boot Mouse
+    echo 1 > "$G/functions/hid.mouse/subclass"     # Boot Interface Subclass
+    echo 5 > "$G/functions/hid.mouse/report_length"
+    echo 1 > "$G/functions/hid.mouse/no_out_endpoint" 2>/dev/null || true
+    # 67-byte USB HID 1.11 5-Button (L/R/M/Back/Fwd) + Rel X/Y + V-Wheel + H-Pan Mouse Descriptor
+    # Byte0=Buttons(5b+3b pad), Byte1=X, Byte2=Y, Byte3=VWheel, Byte4=AC_Pan (Boot-Protocol safe)
+    printf '\x05\x01\x09\x02\xa1\x01\x09\x01\xa1\x00\x05\x09\x19\x01\x29\x05\x15\x00\x25\x01\x95\x05\x75\x01\x81\x02\x95\x01\x75\x03\x81\x03\x05\x01\x09\x30\x09\x31\x09\x38\x15\x81\x25\x7f\x75\x08\x95\x03\x81\x06\x05\x0c\x0a\x38\x02\x15\x81\x25\x7f\x75\x08\x95\x01\x81\x06\xc0\xc0' \
+        > "$G/functions/hid.mouse/report_desc"
+    ln -s "$G/functions/hid.mouse" "$G/configs/c.1/hid.mouse"
+}
+
+add_mass_storage() {
+    local img="$1"
+    local rwmode="${2:-auto}"
+    local is_cdrom=0
+    local is_ro=1
+    case "$img" in
+        *.iso|*.ISO)
+            is_cdrom=1
+            is_ro=1
+            ;;
+        *)
+            is_cdrom=0
+            if [ "$rwmode" = "ro" ]; then is_ro=1; else is_ro=0; fi
+            ;;
+    esac
+    mkdir -p "$G/functions/mass_storage.usb0"
+    echo 0 > "$G/functions/mass_storage.usb0/stall" 2>/dev/null || true
+    echo 1 > "$G/functions/mass_storage.usb0/lun.0/removable"
+    echo "$is_cdrom" > "$G/functions/mass_storage.usb0/lun.0/cdrom"
+    echo "$is_ro" > "$G/functions/mass_storage.usb0/lun.0/ro"
+    echo 0 > "$G/functions/mass_storage.usb0/lun.0/nofua" 2>/dev/null || true
+    echo "Lumia1020 Rescue" > "$G/functions/mass_storage.usb0/lun.0/inquiry_string" 2>/dev/null || true
+    echo "$img" > "$G/functions/mass_storage.usb0/lun.0/file"
+    ln -s "$G/functions/mass_storage.usb0" "$G/configs/c.1/mass_storage.usb0"
+}
+
+add_rndis() {
+    mkdir -p "$G/functions/rndis.usb0"
+    echo "02:10:20:89:60:11" > "$G/functions/rndis.usb0/dev_addr"
+    echo "02:10:20:89:60:12" > "$G/functions/rndis.usb0/host_addr"
+    # Microsoft OS Descriptors so Windows 10/11/PE loads RNDIS driverlessly!
+    echo "RNDIS" > "$G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id" 2>/dev/null || true
+    echo "5162001" > "$G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id" 2>/dev/null || true
+    echo 1 > "$G/os_desc/use" 2>/dev/null || true
+    echo 0xcd > "$G/os_desc/b_vendor_code" 2>/dev/null || true
+    echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true
+    ln -s "$G/configs/c.1" "$G/os_desc/c.1" 2>/dev/null || true
+    ln -s "$G/functions/rndis.usb0" "$G/configs/c.1/rndis.usb0"
+}
+
+# 2. Configure persona with distinct PID so PC OS never caches wrong USB drivers
+echo "0x1d6b" > "$G/idVendor"
+echo "0x00"   > "$G/bDeviceClass"
+echo "0x00"   > "$G/bDeviceSubClass"
+echo "0x00"   > "$G/bDeviceProtocol"
+
+ACTIVE_IMG=""
+case "$MODE" in
+    dev)
+        echo "0x0104" > "$G/idProduct"
+        echo "Lumia 1020 Linux 6.12" > "$G/strings/0x409/product"
+        add_ecm
+        add_acm
+        ;;
+    dev_hid)
+        echo "0x0105" > "$G/idProduct"
+        echo "Lumia 1020 Dev+HID" > "$G/strings/0x409/product"
+        add_ecm
+        add_acm
+        add_hid_kbd
+        add_hid_mouse
+        ;;
+    hid)
+        echo "0x0106" > "$G/idProduct"
+        echo "Lumia 1020 USB KBD+Mouse" > "$G/strings/0x409/product"
+        add_hid_kbd
+        add_hid_mouse
+        ;;
+    iso_pure)
+        echo "0x0107" > "$G/idProduct"
+        echo "Lumia 1020 Boot Drive" > "$G/strings/0x409/product"
+        add_mass_storage "$IMG_PATH" "$ARG3"
+        ACTIVE_IMG="$IMG_PATH"
+        ;;
+    iso_rescue)
+        echo "0x0108" > "$G/idProduct"
+        echo "Lumia 1020 Rescue Kit" > "$G/strings/0x409/product"
+        add_mass_storage "$IMG_PATH" "$ARG3"
+        add_hid_kbd
+        add_hid_mouse
+        ACTIVE_IMG="$IMG_PATH"
+        ;;
+    rndis)
+        echo "0x0109" > "$G/idProduct"
+        echo "0xef"   > "$G/bDeviceClass"
+        echo "0x02"   > "$G/bDeviceSubClass"
+        echo "0x01"   > "$G/bDeviceProtocol"
+        echo "Lumia 1020 RNDIS Net" > "$G/strings/0x409/product"
+        add_rndis
+        ;;
+    *)
+        echo "ERR: unknown mode '$MODE'" >&2
+        exit 1
+        ;;
+esac
+
+# 3. Bind UDC and bring up network interface if applicable
+echo "$UDC_NAME" > "$G/UDC"
+printf '%s\n%s\n' "$MODE" "$ACTIVE_IMG" > "$STATE_FILE"
+
+if [ "$MODE" = "dev" ] || [ "$MODE" = "dev_hid" ] || [ "$MODE" = "rndis" ]; then
+    sleep 0.4
+    ip link set usb0 up 2>/dev/null || true
+    ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+    if [ "$MODE" = "rndis" ] && [ "$ARG2" = "tether" ]; then
+        echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+    fi
+fi
+
+# Give /dev/hidg* friendly permissions right away
+sleep 0.2
+chmod 666 /dev/hidg* 2>/dev/null || true
+
+print_status

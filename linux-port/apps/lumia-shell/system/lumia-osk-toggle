@@ -1,0 +1,13 @@
+#!/bin/sh
+# Toggle Wayland on-screen touch keyboard (wvkbd-mobintl) for 768x1280 screen
+export XDG_RUNTIME_DIR=/run/lumia-xdg
+export WAYLAND_DISPLAY="$(ls /run/lumia-xdg/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n1 | xargs -r basename)"
+[ -z "$WAYLAND_DISPLAY" ] && WAYLAND_DISPLAY=wayland-1
+
+if pidof wvkbd-mobintl >/dev/null 2>&1; then
+    killall wvkbd-mobintl 2>/dev/null || true
+else
+    nohup wvkbd-mobintl -L 330 --bg 080a0f --fg 181d28 --fg-sp 124191 \
+        --press 00aeef --press-sp 00aeef --text ffffff --text-sp ffffff \
+        --fn "DejaVu Sans 20" </dev/null >/dev/null 2>&1 &
+fi

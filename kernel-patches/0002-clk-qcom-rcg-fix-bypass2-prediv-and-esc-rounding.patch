@@ -1,0 +1,51 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 02/19] clk: qcom: clk-rcg: Bypass pre-divider in bypass2_set_rate and round up esc div
+
+Fix two clock divider bugs in drivers/clk/qcom/clk-rcg.c discovered while
+bringing up MSM8960 DSI0 command-mode display from UEFI:
+
+1. clk_rcg_bypass2_determine_rate() assumes the pre-divider is bypassed
+   (div == 1), but clk_rcg_bypass2_set_rate() preserved whatever pre-
+  divider
+   the bootloader left in NS (e.g. /8 from Nokia Lumia UEFI), making
+   dsi1_byte_clk run 8x slower than requested. Always set f.pre_div = 1.
+2. clk_rcg_esc_determine_rate() and clk_rcg_esc_set_rate() used truncating
+   integer division (src_rate / rate), allowing DSI escape clock to exceed
+   the 20 MHz MIPI LP specification. Use DIV_ROUND_UP().
+
+Upstream candidate: linux-clk / linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/clk/qcom/clk-rcg.c b/drivers/clk/qcom/clk-rcg.c
+index 88845baa7..1b502b20a 100644
+--- a/drivers/clk/qcom/clk-rcg.c
++++ b/drivers/clk/qcom/clk-rcg.c
+@@ -572,7 +572,8 @@ static int clk_rcg_bypass2_set_rate(struct clk_hw *hw, unsigned long rate,
+ 		return ret;
+ 
+ 	src = ns_to_src(&rcg->s, ns);
+-	f.pre_div = ns_to_pre_div(&rcg->p, ns) + 1;
++	/* Always bypass the pre-divider to match clk_rcg_bypass2_determine_rate() */
++	f.pre_div = 1;
+ 
+ 	for (i = 0; i < num_parents; i++) {
+ 		if (src == rcg->s.parent_map[i].cfg) {
+@@ -690,7 +691,7 @@ static int clk_rcg_esc_determine_rate(struct clk_hw *hw,
+ 
+ 	src_rate = clk_hw_get_rate(req->best_parent_hw);
+ 
+-	div = src_rate / req->rate;
++	div = DIV_ROUND_UP(src_rate, req->rate);
+ 
+ 	if (div >= 1 && div <= pre_div_max) {
+ 		req->best_parent_rate = src_rate;
+@@ -727,7 +728,7 @@ static int clk_rcg_esc_set_rate(struct clk_hw *hw, unsigned long rate,
+ 		}
+ 	}
+ 
+-	div = parent_rate / rate;
++	div = DIV_ROUND_UP(parent_rate, rate);
+ 
+ 	if (div >= 1 && div <= pre_div_max) {
+ 		f.pre_div = div;

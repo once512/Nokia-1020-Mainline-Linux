@@ -1,0 +1,250 @@
+[    0.000000] Booting Linux on physical CPU 0x0
+[    0.000000] Linux version 6.12.0-dirty (once512@localhost) (arm-none-eabi-gcc (Fedora 14.1.0-2.el10_1) 14.1.0, GNU ld (Fedora 2.44-2.el10_1) 2.44) #5 SMP PREEMPT Wed Dec  2 23:25:11 CST 2026
+[    0.000000] CPU: ARMv7 Processor [511f04d4] revision 4 (ARMv7), cr=10c5787d
+[    0.000000] CPU: div instructions available: patching division code
+[    0.000000] CPU: PIPT / VIPT nonaliasing data cache, PIPT instruction cache
+[    0.000000] OF: fdt: Machine model: Nokia Lumia 1020 (RM-875 / eos)
+[    0.000000] printk: debug: ignoring loglevel setting.
+[    0.000000] Memory policy: Data cache writealloc
+[    0.000000] OF: reserved mem: 0x80400000..0x807bffff (3840 KiB) nomap non-reusable framebuffer@deadbeef
+[    0.000000] cma: Reserved 64 MiB at 0xfa000000 on node -1
+[    0.000000] Zone ranges:
+[    0.000000]   Normal   [mem 0x0000000090000000-0x00000000bfffffff]
+[    0.000000]   HighMem  [mem 0x00000000c0000000-0x00000000fdffffff]
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000090000000-0x00000000fdffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000090000000-0x00000000fdffffff]
+[    0.000000] percpu: Embedded 15 pages/cpu s39372 r0 d22068 u61440
+[    0.000000] pcpu-alloc: s39372 r0 d22068 u61440 alloc=15*4096
+[    0.000000] pcpu-alloc: [0] 0 [0] 1 
+[    0.000000] Kernel command line: console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused loglevel=8 ignore_loglevel panic=30
+[    0.000000] Dentry cache hash table entries: 131072 (order: 7, 524288 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 450560
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    0.000000] trace event string verifier disabled
+[    0.000000] rcu: Preemptible hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU event tracing is enabled.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=4 to nr_cpu_ids=2.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 10 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+[    0.000000] RCU Tasks: Setting shift to 1 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=2.
+[    0.000000] NR_IRQS: 16, nr_irqs: 16, preallocated irqs: 16
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: dg_timer: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 283149695806 ns
+[    0.000001] sched_clock: 32 bits at 7MHz, resolution 148ns, wraps every 318145725365ns
+[    0.000018] Switching to timer-based delay loop, resolution 148ns
+[    0.000420] Console: colour dummy device 80x30
+[    0.000439] printk: legacy console [tty0] enabled
+[    0.000998] Calibrating delay loop (skipped), value calculated using timer frequency.. 13.50 BogoMIPS (lpj=67500)
+[    0.001047] CPU: Testing write buffer coherency: ok
+[    0.001130] pid_max: default: 32768 minimum: 301
+[    0.001295] Mount-cache hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    0.001338] Mountpoint-cache hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    0.002293] CPU0: thread -1, cpu 0, socket 0, mpidr 80000000
+[    0.002331] qcom-mppark: using UEFI ACPI MP Parking Protocol for SMP
+[    0.060923] Setting up static identity map for 0x90100000 - 0x90100060
+[    0.070873] rcu: Hierarchical SRCU implementation.
+[    0.070902] rcu: 	Max phase no-delay instances is 1000.
+[    0.071342] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    0.091126] smp: Bringing up secondary CPUs ...
+[    0.121466] qcom-mppark: waking CPU1 (id=1) via mailbox 0x80302000 -> 0x901012a0
+[    0.121609] CPU1: thread -1, cpu 1, socket 0, mpidr 80000001
+[    0.121836] smp: Brought up 1 node, 2 CPUs
+[    0.121884] SMP: Total of 2 processors activated (27.00 BogoMIPS).
+[    0.121912] CPU: All CPU(s) started in SVC mode.
+[    0.122483] Memory: 1697684K/1802240K available (12288K kernel code, 1914K rwdata, 4700K rodata, 1024K init, 261K bss, 36316K reserved, 65536K cma-reserved, 950272K highmem)
+[    0.123242] devtmpfs: initialized
+[    0.129535] VFP support v0.3: implementor 51 architecture 64 part 4d variant 1 rev 4
+[    0.129861] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[    0.129913] futex hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    0.132499] pinctrl core: initialized pinctrl subsystem
+[    0.134778] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.136281] DMA: preallocated 256 KiB pool for atomic coherent allocations
+[    0.137781] thermal_sys: Registered thermal governor 'step_wise'
+[    0.137859] cpuidle: using governor menu
+[    0.138133] NET: Registered PF_QIPCRTR protocol family
+[    0.138354] hw-breakpoint: Failed to enable monitor mode on CPU 0.
+[    0.145733] platform 800000.pinctrl: Fixed dependency cycle(s) with /soc/pinctrl@800000/ps-hold-default-state
+[    0.147153] platform 900000.clock-controller: Fixed dependency cycle(s) with /soc/clock-controller@28000000
+[    0.152149] qcom_rpm 108000.rpm: RPM firmware 3.0.16845829
+[    0.152500] platform 108000.rpm:regulators: Fixed dependency cycle(s) with /soc/rpm@108000/regulators/s7
+[    0.152557] platform 108000.rpm:regulators: Fixed dependency cycle(s) with /soc/rpm@108000/regulators/s1
+[    0.152610] platform 108000.rpm:regulators: Fixed dependency cycle(s) with /soc/rpm@108000/regulators/s8
+[    0.152661] platform 108000.rpm:regulators: Fixed dependency cycle(s) with /soc/rpm@108000/regulators/l6
+[    0.152713] platform 108000.rpm:regulators: Fixed dependency cycle(s) with /soc/rpm@108000/regulators/s4
+[    0.156619] platform 12500000.usb: Fixed dependency cycle(s) with /soc/usb@12500000/ulpi/phy
+[    0.160450] kprobes: kprobe jump-optimization is enabled. All kprobes are optimized if possible.
+[    0.173107] iommu: Default domain type: Translated
+[    0.173145] iommu: DMA domain TLB invalidation policy: strict mode
+[    0.173821] SCSI subsystem initialized
+[    0.182205] libata version 3.00 loaded.
+[    0.182555] usbcore: registered new interface driver usbfs
+[    0.182628] usbcore: registered new interface driver hub
+[    0.182706] usbcore: registered new device driver usb
+[    0.182922] pps_core: LinuxPPS API ver. 1 registered
+[    0.182949] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    0.182999] PTP clock support registered
+[    0.184701] nfc: nfc_init: NFC Core ver 0.1
+[    0.184822] NET: Registered PF_NFC protocol family
+[    0.185035] vgaarb: loaded
+[    0.185734] s1: Bringing 0uV into 1225000-1225000uV
+[    0.186677] s2: Bringing 0uV into 1300000-1300000uV
+[    0.187052] s3: Bringing 0uV into 500000-500000uV
+[    0.187433] s4: Bringing 0uV into 1800000-1800000uV
+[    0.187513] clocksource: Switched to clocksource dg_timer
+[    0.188643] s7: Bringing 0uV into 1150000-1150000uV
+[    0.189149] s8: Bringing 0uV into 2200000-2200000uV
+[    0.190658] l1: Bringing 0uV into 1050000-1050000uV
+[    0.191398] l2: Bringing 0uV into 1200000-1200000uV
+[    0.192445] l3: Bringing 0uV into 3075000-3075000uV
+[    0.193380] l4: Bringing 0uV into 1800000-1800000uV
+[    0.194276] l5: Bringing 0uV into 2950000-2950000uV
+[    0.195079] l6: Bringing 0uV into 2950000-2950000uV
+[    0.195584] l7: Bringing 0uV into 1850000-1850000uV
+[    0.196375] l8: Bringing 0uV into 2800000-2800000uV
+[    0.196963] l9: Bringing 0uV into 2850000-2850000uV
+[    0.197900] l10: Bringing 0uV into 2900000-2900000uV
+[    0.198399] l11: Bringing 0uV into 2800000-2800000uV
+[    0.199337] l14: Bringing 0uV into 1800000-1800000uV
+[    0.201110] l18: Bringing 0uV into 1300000-1300000uV
+[    0.202155] l23: Bringing 0uV into 1800000-1800000uV
+[    0.203310] l24: Bringing 0uV into 750000-750000uV
+[    0.203825] l25: Bringing 0uV into 1225000-1225000uV
+[    0.216764] NET: Registered PF_INET protocol family
+[    0.217055] IP idents hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    0.218646] tcp_listen_portaddr_hash hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    0.218695] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.218737] TCP established hash table entries: 8192 (order: 3, 32768 bytes, linear)
+[    0.218875] TCP bind hash table entries: 8192 (order: 5, 131072 bytes, linear)
+[    0.219032] TCP: Hash tables configured (established 8192 bind 8192)
+[    0.219149] UDP hash table entries: 512 (order: 2, 16384 bytes, linear)
+[    0.219203] UDP-Lite hash table entries: 512 (order: 2, 16384 bytes, linear)
+[    0.219383] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.240543] RPC: Registered named UNIX socket transport module.
+[    0.240585] RPC: Registered udp transport module.
+[    0.240610] RPC: Registered tcp transport module.
+[    0.240633] RPC: Registered tcp-with-tls transport module.
+[    0.240656] RPC: Registered tcp NFSv4.1 backchannel transport module.
+[    0.241950] PCI: CLS 0 bytes, default 64
+[    0.242335] Trying to unpack rootfs image as initramfs...
+[    0.247964] Initialise system trusted keyrings
+[    0.248304] workingset: timestamp_bits=30 max_order=19 bucket_order=0
+[    0.259328] NFS: Registering the id_resolver key type
+[    0.259441] Key type id_resolver registered
+[    0.259471] Key type id_legacy registered
+[    0.260698] Key type cifs.idmap registered
+[    0.260745] jffs2: version 2.2. (NAND) © 2001-2006 Red Hat, Inc.
+[    0.260848] fuse: init (API version 7.41)
+[    0.287319] Freeing initrd memory: 616K
+[    0.419037] NET: Registered PF_ALG protocol family
+[    0.419085] Key type asymmetric registered
+[    0.419114] Asymmetric key parser 'x509' registered
+[    0.419321] bounce: pool size: 64 pages
+[    0.419419] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 246)
+[    0.419453] io scheduler mq-deadline registered
+[    0.419481] io scheduler kyber registered
+[    0.419545] io scheduler bfq registered
+[    0.425158] simple-framebuffer 80400000.framebuffer0: framebuffer at 0x80400000, 0x3c0000 bytes
+[    0.425203] simple-framebuffer 80400000.framebuffer0: format=x8r8g8b8, mode=768x1280x32, linelength=3072
+[    0.430363] Console: switching to colour frame buffer device 96x80
+[    0.434807] simple-framebuffer 80400000.framebuffer0: fb0: simplefb registered!
+[    0.453551] gsbi 16400000.gsbi: GSBI port protocol: 6 crci: 0
+[    0.454786] gsbi 16000000.gsbi: GSBI port protocol: 2 crci: 0
+[    0.455930] gsbi 16200000.gsbi: GSBI port protocol: 2 crci: 0
+[    0.457724] gsbi 16300000.gsbi: GSBI port protocol: 2 crci: 0
+[    0.458855] gsbi 1a200000.gsbi: GSBI port protocol: 2 crci: 0
+[    0.459990] gsbi 12480000.gsbi: GSBI port protocol: 2 crci: 0
+[    0.463226] msm_serial 16440000.serial: msm_serial: detected port #0
+[    0.463391] msm_serial 16440000.serial: uartclk = 1843200
+[    0.463861] 16440000.serial: ttyMSM0 at MMIO 0x16440000 (irq = 30, base_baud = 115200) is a MSM
+[    0.464596] msm_serial: driver initialized
+[    0.478833] brd: module loaded
+[    0.486203] loop: module loaded
+[    0.486790] ssbi 500000.ssbi: SSBI controller type: 'pmic-arbiter'
+[    0.487739] pm8xxx_probe: PMIC revision 1: F4
+[    0.487816] pm8xxx_probe: PMIC revision 2: 06
+[    0.497165] SCSI Media Changer driver v0.25 
+[    0.500963] SLIP: version 0.8.4-NET3.019-NEWTTY (dynamic channels, max=256) (6 bit encapsulation enabled).
+[    0.501080] CSLIP: code copyright 1989 Regents of the University of California.
+[    0.501218] usbcore: registered new interface driver ax88179_178a
+[    0.501336] usbcore: registered new interface driver cdc_ether
+[    0.501454] usbcore: registered new interface driver net1080
+[    0.501573] usbcore: registered new interface driver cdc_subset
+[    0.501692] usbcore: registered new interface driver cdc_ncm
+[    0.501813] usbcore: registered new interface driver r8153_ecm
+[    0.503053] usbcore: registered new interface driver cdc_acm
+[    0.503132] cdc_acm: USB Abstract Control Model driver for USB modems and ISDN adapters
+[    0.503756] msm_hsusb 12500000.usb: GCC USB pre: hclk=00000050 md=000500df ns=00e40043 rst=00000000 halt=278da7ad pll8=0010bf00/00010001/00000000
+[    0.561634] input: pmic8xxx_pwrkey as /devices/platform/soc/500000.ssbi/500000.ssbi:pmic/500000.ssbi:pmic:pwrkey@1c/input/input0
+[    0.564397] rtc-pm8xxx 500000.ssbi:pmic:rtc@11d: registered as rtc0
+[    0.564544] rtc-pm8xxx 500000.ssbi:pmic:rtc@11d: setting system clock to 1970-01-01T00:04:35 UTC (275)
+[    0.564745] i2c_dev: i2c /dev entries driver
+[    0.686836] rmi4_i2c 1-004b: registering I2C-connected sensor
+[    0.802656] rmi4_f01 rmi4-00.fn01: found RMI device, manufacturer: Synaptics, product: PLG0150-02, fw id: 1499696
+[    0.827113] input: Synaptics PLG0150-02 as /devices/platform/soc/16200000.gsbi/16280000.i2c/i2c-1/1-004b/rmi4-00/input/input1
+[    0.833216] pn544_hci_i2c 3-002b: NFC: Detecting nfc_en polarity
+[    0.892230] pn544_hci_i2c 3-002b: NFC: nfc_en polarity : active low
+[    0.911938] gcc-msm8960 900000.clock-controller: tsens_probe: init failed
+[    0.914623] qcom-tsens qcom-tsens: probe with driver qcom-tsens failed with error -22
+[    0.918780] device-mapper: ioctl: 4.48.0-ioctl (2023-03-01) initialised: dm-devel@lists.linux.dev
+[    0.925618] sdhci: Secure Digital Host Controller Interface driver
+[    0.928423] sdhci: Copyright(c) Pierre Ossman
+[    0.931165] mmci-pl18x 12400000.mmc: mmc0: PL180 manf 51 rev0 at 0x12400000 irq 46,0 (pio)
+[    0.933993] sdhci-pltfm: SDHCI platform and OF driver helper
+[    0.937225] mmci-pl18x 12400000.mmc: DMA channels RX dma0chan1, TX dma0chan2
+[    0.937598] usbcore: registered new interface driver usbhid
+[    0.942797] usbhid: USB HID core driver
+[    1.031593] mmc0: new high speed MMC card at address 0001
+[    1.045391] mmcblk0: mmc0:0001 MBG4WA 29.1 GiB
+[    1.054666] GPT:partition_entry_array_crc32 values don't match: 0x7590f3ae != 0xfcdfae15
+[    1.057680] GPT: Use GNU Parted to correct GPT errors.
+[    1.060615]  mmcblk0: p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31
+[    1.069526] pm8xxx-adc 500000.ssbi:pmic:xoadc@197: absolute calibration dx = 625000 uV, dy = 4 units
+[    1.073326] mmcblk0boot0: mmc0:0001 MBG4WA 4.00 MiB
+[    1.079095] pm8xxx-adc 500000.ssbi:pmic:xoadc@197: ratiometric calibration dx = 1800, dy = -29006 units
+[    1.080107] mmcblk0boot1: mmc0:0001 MBG4WA 4.00 MiB
+[    1.084964] pm8xxx-adc 500000.ssbi:pmic:xoadc@197: PM8921-XOADC XOADC driver enabled
+[    1.089718] mmcblk0rpmb: mmc0:0001 MBG4WA 4.00 MiB, chardev (241:0)
+[    1.097641] iio iio:device2: interrupts on the rising edge
+[    1.101768] SPI driver st-gyro-spi has no spi_device_id for st,l3g4200d-gyro
+[    1.104774] SPI driver st-gyro-spi has no spi_device_id for st,lsm330d-gyro
+[    1.107797] SPI driver st-gyro-spi has no spi_device_id for st,lsm330dl-gyro
+[    1.110711] SPI driver st-gyro-spi has no spi_device_id for st,lsm330dlc-gyro
+[    1.113592] SPI driver st-gyro-spi has no spi_device_id for st,l3gd20-gyro
+[    1.116437] SPI driver st-gyro-spi has no spi_device_id for st,l3gd20h-gyro
+[    1.119349] SPI driver st-gyro-spi has no spi_device_id for st,l3g4is-gyro
+[    1.122169] SPI driver st-gyro-spi has no spi_device_id for st,lsm330-gyro
+[    1.124985] SPI driver st-gyro-spi has no spi_device_id for st,lsm9ds0-gyro
+[    1.186857] ak8974 4-000f: detected hscdtd008a
+[    1.234074] hw perfevents: enabled with armv7_krait PMU driver, 5 (8000000f) counters available
+[    1.241567] NET: Registered PF_PACKET protocol family
+[    1.244622] Key type dns_resolver registered
+[    1.247874] Registering SWP/SWPB emulation handler
+[    1.265497] Loading compiled-in X.509 certificates
+[    1.306821] input: gpio-keys as /devices/platform/gpio-keys/input/input2
+[    1.311099] cfg80211: Loading compiled-in X.509 certificates for regulatory database
+[    1.316193] Loaded X.509 cert 'sforshee: 00b28ddf47aef9cea7'
+[    1.320807] Loaded X.509 cert 'wens: 61c038651aabdcf94bd0ac7ff06c7248db18c600'
+[    1.323951] platform regulatory.0: Direct firmware load for regulatory.db failed with error -2
+[    1.330127] clk: Not disabling unused clocks
+[    1.333158] PM: genpd: Not disabling unused power domains
+[    1.337434] Freeing unused kernel image (initmem) memory: 1024K
+[    1.340663] cfg80211: failed to load regulatory.db
+[    1.343778] Run /init as init process
+[    1.347005]   with arguments:
+[    1.350075]     /init
+[    1.353068]   with environment:
+[    1.356062]     HOME=/
+[    1.359148]     TERM=linux
+[    1.607235] configfs-gadget.lumia1020 gadget.0: HOST MAC 02:10:20:89:60:02
+[    1.608838] configfs-gadget.lumia1020 gadget.0: MAC 02:10:20:89:60:01
+[    3.487272] ak8974 4-000f: timeout waiting for DRDY
+[    3.527156] ak8974 4-000f: timeout waiting for DRDY
+[    3.567187] ak8974 4-000f: timeout waiting for DRDY
+[    3.607026] ak8974 4-000f: timeout waiting for DRDY
+[    3.647041] ak8974 4-000f: timeout waiting for DRDY
+[    3.697029] ak8974 4-000f: timeout waiting for DRDY

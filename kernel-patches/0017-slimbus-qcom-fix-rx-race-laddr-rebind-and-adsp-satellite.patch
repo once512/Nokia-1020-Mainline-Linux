@@ -1,0 +1,1065 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 17/19] slimbus: qcom-ctrl/core: Fix RX ring race, logical-addr rebind after reset, and ADSP satellite handshake
+
+Fix multiple mainline SLIMbus bugs encountered when driving the WCD9310
+(Tabla) audio codec and MSM8960 ADSP satellite on Nokia Lumia 1020:
+
+1. qcom-ctrl.c: Fix RX ring buffer tail-pointer concurrency race (write
+   message before advancing tail index) and add legacy Qualcomm ADSP
+   satellite manager capability handshake.
+2. core.c / messaging.c: Re-issue logical address assignment frames when
+   a SLIMbus codec resets instead of silently reusing stale cached laddrs.
+3. stream.c: Fix SLIMbus data-channel slot allocation for 48 kHz capture
+   and playback streams.
+4. dt-bindings: Document required MSM8960 qcom,slim properties.
+
+Upstream candidate (split into bugfix + feature patches): linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/Documentation/devicetree/bindings/slimbus/qcom,slim.yaml b/Documentation/devicetree/bindings/slimbus/qcom,slim.yaml
+index 883bda58c..460636910 100644
+--- a/Documentation/devicetree/bindings/slimbus/qcom,slim.yaml
++++ b/Documentation/devicetree/bindings/slimbus/qcom,slim.yaml
+@@ -16,6 +16,18 @@ description:
+ 
+ allOf:
+   - $ref: slimbus.yaml#
++  - if:
++      properties:
++        reg:
++          minItems: 3
++    then:
++      properties:
++        clocks:
++          minItems: 3
++    else:
++      properties:
++        clocks:
++          maxItems: 2
+ 
+ properties:
+   compatible:
+@@ -25,24 +37,32 @@ properties:
+       - const: qcom,slim
+ 
+   reg:
++    minItems: 2
+     items:
+       - description: Physical address of controller register blocks
+       - description: SLEW RATE register
++      - description: Controller BAM registers
+ 
+   reg-names:
++    minItems: 2
+     items:
+       - const: ctrl
+       - const: slew
++      - const: bam
+ 
+   clocks:
++    minItems: 2
+     items:
+       - description: Interface clock for this controller
+-      - description: Interrupt for controller core's BAM
++      - description: SLIMbus core clock
++      - description: BAM clock
+ 
+   clock-names:
++    minItems: 2
+     items:
+       - const: iface
+       - const: core
++      - const: bam
+ 
+   interrupts:
+     maxItems: 1
+diff --git a/drivers/slimbus/core.c b/drivers/slimbus/core.c
+index 65e5515f7..d4e46900b 100644
+--- a/drivers/slimbus/core.c
++++ b/drivers/slimbus/core.c
+@@ -367,6 +367,7 @@ static struct slim_device *find_slim_device(struct slim_controller *ctrl,
+  *
+  * Return: pointer to a device if it has already reported. Creates a new
+  * device and returns pointer to it if the device has not yet enumerated.
++ * The caller must release the returned device with put_device().
+  */
+ struct slim_device *slim_get_device(struct slim_controller *ctrl,
+ 				    struct slim_eaddr *e_addr)
+@@ -378,6 +379,7 @@ struct slim_device *slim_get_device(struct slim_controller *ctrl,
+ 		sbdev = slim_alloc_device(ctrl, e_addr, NULL);
+ 		if (!sbdev)
+ 			return ERR_PTR(-ENOMEM);
++		get_device(&sbdev->dev);
+ 	}
+ 
+ 	return sbdev;
+@@ -427,11 +429,14 @@ static int slim_device_alloc_laddr(struct slim_device *sbdev,
+ 				   bool report_present)
+ {
+ 	struct slim_controller *ctrl = sbdev->ctrl;
++	bool new_addr = false;
+ 	u8 laddr;
+ 	int ret;
+ 
+ 	mutex_lock(&ctrl->lock);
+-	if (ctrl->get_laddr) {
++	if (sbdev->is_laddr_valid) {
++		laddr = sbdev->laddr;
++	} else if (ctrl->get_laddr) {
+ 		ret = ctrl->get_laddr(ctrl, &sbdev->e_addr, &laddr);
+ 		if (ret < 0)
+ 			goto err;
+@@ -442,15 +447,18 @@ static int slim_device_alloc_laddr(struct slim_device *sbdev,
+ 			goto err;
+ 
+ 		laddr = ret;
++		new_addr = true;
+ 	} else {
+ 		ret = -EINVAL;
+ 		goto err;
+ 	}
+ 
+-	if (ctrl->set_laddr) {
++	/* A client may reannounce after a reset and need its address again. */
++	if (ctrl->set_laddr && (report_present || !sbdev->is_laddr_valid)) {
+ 		ret = ctrl->set_laddr(ctrl, &sbdev->e_addr, laddr);
+ 		if (ret) {
+-			ret = -EINVAL;
++			if (new_addr)
++				ida_free(&ctrl->laddr_ida, laddr);
+ 			goto err;
+ 		}
+ 	}
+@@ -491,24 +499,27 @@ int slim_device_report_present(struct slim_controller *ctrl,
+ 	struct slim_device *sbdev;
+ 	int ret;
+ 
+-	ret = pm_runtime_get_sync(ctrl->dev);
++	ret = pm_runtime_resume_and_get(ctrl->dev);
++	if (ret < 0)
++		return ret;
+ 
+ 	if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
+ 		dev_err(ctrl->dev, "slim ctrl not active,state:%d, ret:%d\n",
+ 				    ctrl->sched.clk_state, ret);
++		ret = -EIO;
+ 		goto slimbus_not_active;
+ 	}
+ 
+ 	sbdev = slim_get_device(ctrl, e_addr);
+-	if (IS_ERR(sbdev))
+-		return -ENODEV;
+-
+-	if (sbdev->is_laddr_valid) {
+-		*laddr = sbdev->laddr;
+-		return 0;
++	if (IS_ERR(sbdev)) {
++		ret = PTR_ERR(sbdev);
++		goto slimbus_not_active;
+ 	}
+ 
+ 	ret = slim_device_alloc_laddr(sbdev, true);
++	if (!ret)
++		*laddr = sbdev->laddr;
++	put_device(&sbdev->dev);
+ 
+ slimbus_not_active:
+ 	pm_runtime_mark_last_busy(ctrl->dev);
+diff --git a/drivers/slimbus/messaging.c b/drivers/slimbus/messaging.c
+index 242570a5e..56e5efb83 100644
+--- a/drivers/slimbus/messaging.c
++++ b/drivers/slimbus/messaging.c
+@@ -125,10 +125,13 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+ 		clk_pause_msg = true;
+ 
+ 	if (!clk_pause_msg) {
+-		ret = pm_runtime_get_sync(ctrl->dev);
++		ret = pm_runtime_resume_and_get(ctrl->dev);
++		if (ret < 0)
++			return ret;
+ 		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
+ 			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
+ 				ctrl->sched.clk_state, ret);
++			ret = -EIO;
+ 			goto slim_xfer_err;
+ 		}
+ 	}
+@@ -139,7 +142,7 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+ 	if (need_tid) {
+ 		ret = slim_alloc_txn_tid(ctrl, txn);
+ 		if (ret)
+-			return ret;
++			goto slim_xfer_err;
+ 
+ 		if (!txn->msg->comp)
+ 			txn->comp = &done;
+@@ -148,6 +151,8 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+ 	}
+ 
+ 	ret = ctrl->xfer_msg(ctrl, txn);
++	if (ret && need_tid)
++		slim_free_txn_tid(ctrl, txn);
+ 
+ 	if (!ret && need_tid && !txn->msg->comp) {
+ 		unsigned long ms = txn->rl + HZ;
+@@ -165,7 +170,7 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+ 			txn->mt, txn->mc, txn->la, ret);
+ 
+ slim_xfer_err:
+-	if (!clk_pause_msg && (txn->tid == 0  || ret == -ETIMEDOUT)) {
++	if (!clk_pause_msg && (!need_tid || ret)) {
+ 		/*
+ 		 * remove runtime-pm vote if this was TX only, or
+ 		 * if there was error during this transaction
+diff --git a/drivers/slimbus/qcom-ctrl.c b/drivers/slimbus/qcom-ctrl.c
+index e25f9bdd9..222901f93 100644
+--- a/drivers/slimbus/qcom-ctrl.c
++++ b/drivers/slimbus/qcom-ctrl.c
+@@ -14,6 +14,7 @@
+ #include <linux/clk.h>
+ #include <linux/of.h>
+ #include <linux/pm_runtime.h>
++#include <linux/unaligned.h>
+ #include "slimbus.h"
+ 
+ /* Manager registers */
+@@ -67,6 +68,25 @@
+ #define SLIM_ROOT_FREQ 24576000
+ #define QCOM_SLIM_AUTOSUSPEND 1000
+ 
++#define QCOM_SLIM_MASTER_CAPABILITY	0x00
++#define QCOM_SLIM_REPORT_SATELLITE	0x01
++#define QCOM_SLIM_ADDR_QUERY		0x0d
++#define QCOM_SLIM_ADDR_REPLY		0x0e
++#define QCOM_SLIM_DEFINE_ACTIVATE	0x21
++#define QCOM_SLIM_CHAN_CONTROL		0x23
++#define QCOM_SLIM_RECONFIG_NOW		0x24
++#define QCOM_SLIM_GENERIC_ACK		0x25
++#define QCOM_SLIM_CONNECT_SRC		0x2c
++#define QCOM_SLIM_CONNECT_SINK		0x2d
++#define QCOM_SLIM_DISCONNECT_PORT	0x2e
++#define QCOM_SLIM_ACK_SUCCESS		0x20
++#define QCOM_SLIM_ADSP_INDEX		0x03
++#define QCOM_SLIM_CHAN_REMOVE		2
++
++#define EOS_SLIM_SUBFRAME_IDLE		0x00
++#define EOS_SLIM_SUBFRAME_24_CTRL_32	0x1f
++#define EOS_SLIM_PCM_SEGMENT_DIST	0xc9c
++
+ /* MAX message size over control channel */
+ #define SLIM_MSGQ_BUF_LEN	40
+ #define QCOM_TX_MSGS 2
+@@ -79,11 +99,22 @@
+ #define CFG_PORT_V2(r) ((r ## _V2))
+ #define	COMP_CFG_V2		4
+ #define	COMP_TRUST_CFG_V2	0x3000
++#define PGD_CFG_V2		0x800
+ 
+ /* V1 Component registers */
+ #define CFG_PORT_V1(r) ((r ## _V1))
+ #define	COMP_CFG_V1		0
+ #define	COMP_TRUST_CFG_V1	0x14
++#define PGD_CFG_V1		0x1000
++#define PGD_CFG_ENABLE		BIT(0)
++
++/* LPASS BAM v1.3 registers used by the ADSP-owned data pipes. */
++#define SLIM_BAM_CTRL		0xf80
++#define SLIM_BAM_DESC_THRESHOLD	0xf88
++#define SLIM_BAM_CONFIG		0xffc
++#define SLIM_BAM_RESET		BIT(0)
++#define SLIM_BAM_ENABLE		BIT(1)
++#define SLIM_BAM_DEFAULT_CONFIG	0x07fff004
+ 
+ /* Resource group info for manager, and non-ported generic device-components */
+ #define EE_MGR_RSC_GRP	(1 << 10)
+@@ -99,22 +130,33 @@ struct slim_ctrl_buf {
+ 	int		n;
+ };
+ 
++struct qcom_slim_tx {
++	struct completion done;
++	int status;
++};
++
+ struct qcom_slim_ctrl {
+ 	struct slim_controller  ctrl;
+ 	struct slim_framer	framer;
+ 	struct device		*dev;
+ 	void __iomem		*base;
+-	void __iomem		*slew_reg;
++	void __iomem		*bam;
+ 
+ 	struct slim_ctrl_buf	rx;
+ 	struct slim_ctrl_buf	tx;
+ 
+-	struct completion	**wr_comp;
++	struct qcom_slim_tx	*pending[QCOM_TX_MSGS];
+ 	int			irq;
+ 	struct workqueue_struct *rxwq;
+ 	struct work_struct	wd;
+ 	struct clk		*rclk;
+ 	struct clk		*hclk;
++	struct clk		*bam_clk;
++	bool			eos_adsp;
++	u8			adsp_laddr;
++	u8			adsp_channel;
++	u8			adsp_reconfig;
++	bool			adsp_active;
+ };
+ 
+ static void qcom_slim_queue_tx(struct qcom_slim_ctrl *ctrl, void *buf,
+@@ -128,39 +170,43 @@ static void qcom_slim_queue_tx(struct qcom_slim_ctrl *ctrl, void *buf,
+ 	mb();
+ }
+ 
+-static void *slim_alloc_rxbuf(struct qcom_slim_ctrl *ctrl)
++static bool slim_queue_rx(struct qcom_slim_ctrl *ctrl, const void *buf, u8 len)
+ {
+ 	unsigned long flags;
+-	int idx;
++	void *slot;
+ 
+ 	spin_lock_irqsave(&ctrl->rx.lock, flags);
+ 	if ((ctrl->rx.tail + 1) % ctrl->rx.n == ctrl->rx.head) {
+ 		spin_unlock_irqrestore(&ctrl->rx.lock, flags);
+-		dev_err(ctrl->dev, "RX QUEUE full!");
+-		return NULL;
++		dev_err(ctrl->dev, "RX queue full\n");
++		return false;
+ 	}
+-	idx = ctrl->rx.tail;
++	slot = ctrl->rx.base + ctrl->rx.tail * ctrl->rx.sl_sz;
++	memcpy(slot, buf, len);
+ 	ctrl->rx.tail = (ctrl->rx.tail + 1) % ctrl->rx.n;
+ 	spin_unlock_irqrestore(&ctrl->rx.lock, flags);
+ 
+-	return ctrl->rx.base + (idx * ctrl->rx.sl_sz);
++	return true;
+ }
+ 
+ static void slim_ack_txn(struct qcom_slim_ctrl *ctrl, int err)
+ {
+-	struct completion *comp;
++	struct qcom_slim_tx *tx;
+ 	unsigned long flags;
+ 	int idx;
+ 
+ 	spin_lock_irqsave(&ctrl->tx.lock, flags);
+-	idx = ctrl->tx.head;
+-	ctrl->tx.head = (ctrl->tx.head + 1) % ctrl->tx.n;
++	if (ctrl->tx.head != ctrl->tx.tail) {
++		idx = ctrl->tx.head;
++		ctrl->tx.head = (idx + 1) % ctrl->tx.n;
++		tx = ctrl->pending[idx];
++		ctrl->pending[idx] = NULL;
++		if (tx) {
++			tx->status = err;
++			complete(&tx->done);
++		}
++	}
+ 	spin_unlock_irqrestore(&ctrl->tx.lock, flags);
+-
+-	comp = ctrl->wr_comp[idx];
+-	ctrl->wr_comp[idx] = NULL;
+-
+-	complete(comp);
+ }
+ 
+ static irqreturn_t qcom_slim_handle_tx_irq(struct qcom_slim_ctrl *ctrl,
+@@ -207,7 +253,7 @@ static irqreturn_t qcom_slim_handle_tx_irq(struct qcom_slim_ctrl *ctrl,
+ static irqreturn_t qcom_slim_handle_rx_irq(struct qcom_slim_ctrl *ctrl,
+ 					   u32 stat)
+ {
+-	u32 *rx_buf, pkt[10];
++	u32 pkt[SLIM_MSGQ_BUF_LEN / sizeof(u32)];
+ 	bool q_rx = false;
+ 	u8 mc, mt, len;
+ 
+@@ -216,35 +262,30 @@ static irqreturn_t qcom_slim_handle_rx_irq(struct qcom_slim_ctrl *ctrl,
+ 	len = SLIM_HEADER_GET_RL(pkt[0]);
+ 	mc = SLIM_HEADER_GET_MC(pkt[0]>>8);
+ 
+-	/*
+-	 * this message cannot be handled by ISR, so
+-	 * let work-queue handle it
+-	 */
+-	if (mt == SLIM_MSG_MT_CORE && mc == SLIM_MSG_MC_REPORT_PRESENT) {
+-		rx_buf = (u32 *)slim_alloc_rxbuf(ctrl);
+-		if (!rx_buf) {
+-			dev_err(ctrl->dev, "dropping RX:0x%x due to RX full\n",
+-					pkt[0]);
+-			goto rx_ret_irq;
+-		}
+-		rx_buf[0] = pkt[0];
+-
+-	} else {
+-		rx_buf = pkt;
++	if (len < sizeof(pkt[0]) || len > sizeof(pkt)) {
++		dev_err(ctrl->dev, "invalid RX message length %u\n", len);
++		goto rx_ret_irq;
+ 	}
+ 
+-	__ioread32_copy(rx_buf + 1, ctrl->base + MGR_RX_MSG + 4,
+-			DIV_ROUND_UP(len, 4));
++	__ioread32_copy(pkt + 1, ctrl->base + MGR_RX_MSG + sizeof(pkt[0]),
++			DIV_ROUND_UP(len - sizeof(pkt[0]), sizeof(pkt[0])));
++
++	if (ctrl->eos_adsp && (mt == SLIM_MSG_MT_SRC_REFERRED_USER ||
++			      mt == SLIM_MSG_MT_DEST_REFERRED_USER)) {
++		q_rx = slim_queue_rx(ctrl, pkt, len);
++		goto rx_ret_irq;
++	}
+ 
+ 	switch (mc) {
+ 
+ 	case SLIM_MSG_MC_REPORT_PRESENT:
+-		q_rx = true;
++		if (mt == SLIM_MSG_MT_CORE && len >= 8)
++			q_rx = slim_queue_rx(ctrl, pkt, len);
+ 		break;
+ 	case SLIM_MSG_MC_REPLY_INFORMATION:
+ 	case SLIM_MSG_MC_REPLY_VALUE:
+-		slim_msg_response(&ctrl->ctrl, (u8 *)(rx_buf + 1),
+-				  (u8)(*rx_buf >> 24), (len - 4));
++		slim_msg_response(&ctrl->ctrl, (u8 *)(pkt + 1),
++				  (u8)(pkt[0] >> 24), len - sizeof(pkt[0]));
+ 		break;
+ 	default:
+ 		dev_err(ctrl->dev, "unsupported MC,%x MT:%x\n",
+@@ -278,9 +319,17 @@ static irqreturn_t qcom_slim_interrupt(int irq, void *d)
+ static int qcom_clk_pause_wakeup(struct slim_controller *sctrl)
+ {
+ 	struct qcom_slim_ctrl *ctrl = dev_get_drvdata(sctrl->dev);
++	int ret;
+ 
+-	clk_prepare_enable(ctrl->hclk);
+-	clk_prepare_enable(ctrl->rclk);
++	ret = clk_prepare_enable(ctrl->hclk);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(ctrl->rclk);
++	if (ret)
++		goto disable_hclk;
++	ret = clk_prepare_enable(ctrl->bam_clk);
++	if (ret)
++		goto disable_rclk;
+ 	enable_irq(ctrl->irq);
+ 
+ 	writel_relaxed(1, ctrl->base + FRM_WAKEUP);
+@@ -297,11 +346,16 @@ static int qcom_clk_pause_wakeup(struct slim_controller *sctrl)
+ 	 */
+ 	usleep_range(1250, 2500);
+ 	return 0;
++
++disable_rclk:
++	clk_disable_unprepare(ctrl->rclk);
++disable_hclk:
++	clk_disable_unprepare(ctrl->hclk);
++	return ret;
+ }
+ 
+ static void *slim_alloc_txbuf(struct qcom_slim_ctrl *ctrl,
+-			      struct slim_msg_txn *txn,
+-			      struct completion *done)
++			      struct qcom_slim_tx *tx, int *slot)
+ {
+ 	unsigned long flags;
+ 	int idx;
+@@ -313,7 +367,8 @@ static void *slim_alloc_txbuf(struct qcom_slim_ctrl *ctrl,
+ 		return NULL;
+ 	}
+ 	idx = ctrl->tx.tail;
+-	ctrl->wr_comp[idx] = done;
++	ctrl->pending[idx] = tx;
++	*slot = idx;
+ 	ctrl->tx.tail = (ctrl->tx.tail + 1) % ctrl->tx.n;
+ 
+ 	spin_unlock_irqrestore(&ctrl->tx.lock, flags);
+@@ -326,39 +381,41 @@ static int qcom_xfer_msg(struct slim_controller *sctrl,
+ 			 struct slim_msg_txn *txn)
+ {
+ 	struct qcom_slim_ctrl *ctrl = dev_get_drvdata(sctrl->dev);
+-	DECLARE_COMPLETION_ONSTACK(done);
+-	void *pbuf = slim_alloc_txbuf(ctrl, txn, &done);
++	struct qcom_slim_tx tx;
+ 	unsigned long ms = txn->rl + HZ;
+ 	u8 *puc;
+-	int ret = 0, retries = QCOM_BUF_ALLOC_RETRIES;
+-	unsigned long time_left;
++	int slot, retries = QCOM_BUF_ALLOC_RETRIES;
++	unsigned long flags;
++	void *pbuf;
+ 	u8 la = txn->la;
++	/* The controller excludes the length field from the wire length. */
++	u8 len = txn->rl - 1;
+ 	u32 *head;
+-	/* HW expects length field to be excluded */
+-	txn->rl--;
+ 
+-	/* spin till buffer is made available */
++	init_completion(&tx.done);
++	pbuf = slim_alloc_txbuf(ctrl, &tx, &slot);
++	/* Wait for the previous transfer to free the message buffer. */
+ 	if (!pbuf) {
+ 		while (retries--) {
+ 			usleep_range(10000, 15000);
+-			pbuf = slim_alloc_txbuf(ctrl, txn, &done);
++			pbuf = slim_alloc_txbuf(ctrl, &tx, &slot);
+ 			if (pbuf)
+ 				break;
+ 		}
+ 	}
+ 
+-	if (retries < 0 && !pbuf)
++	if (!pbuf)
+ 		return -ENOMEM;
+ 
+ 	puc = (u8 *)pbuf;
+ 	head = (u32 *)pbuf;
+ 
+ 	if (txn->dt == SLIM_MSG_DEST_LOGICALADDR) {
+-		*head = SLIM_MSG_ASM_FIRST_WORD(txn->rl, txn->mt,
++		*head = SLIM_MSG_ASM_FIRST_WORD(len, txn->mt,
+ 						txn->mc, 0, la);
+ 		puc += 3;
+ 	} else {
+-		*head = SLIM_MSG_ASM_FIRST_WORD(txn->rl, txn->mt,
++		*head = SLIM_MSG_ASM_FIRST_WORD(len, txn->mt,
+ 						txn->mc, 1, la);
+ 		puc += 2;
+ 	}
+@@ -374,16 +431,18 @@ static int qcom_xfer_msg(struct slim_controller *sctrl,
+ 	if (txn->msg && txn->msg->wbuf)
+ 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
+ 
+-	qcom_slim_queue_tx(ctrl, head, txn->rl, MGR_TX_MSG);
+-	time_left = wait_for_completion_timeout(&done, msecs_to_jiffies(ms));
+-
+-	if (!time_left) {
++	qcom_slim_queue_tx(ctrl, head, len, MGR_TX_MSG);
++	if (!wait_for_completion_timeout(&tx.done, msecs_to_jiffies(ms))) {
++		spin_lock_irqsave(&ctrl->tx.lock, flags);
++		if (ctrl->pending[slot] == &tx)
++			ctrl->pending[slot] = NULL;
++		spin_unlock_irqrestore(&ctrl->tx.lock, flags);
+ 		dev_err(ctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
+ 					txn->mt);
+-		ret = -ETIMEDOUT;
++		return -ETIMEDOUT;
+ 	}
+ 
+-	return ret;
++	return tx.status;
+ 
+ }
+ 
+@@ -437,6 +496,204 @@ static int slim_get_current_rxbuf(struct qcom_slim_ctrl *ctrl, void *buf)
+ 	return 0;
+ }
+ 
++static int qcom_slim_send(struct qcom_slim_ctrl *ctrl, u8 mt, u8 mc, u8 la,
++			  u8 *data, u8 len)
++{
++	struct slim_val_inf msg = { .wbuf = data, .num_bytes = len };
++	struct slim_msg_txn txn = {
++		.rl = len + 4,
++		.mt = mt,
++		.mc = mc,
++		.dt = SLIM_MSG_DEST_LOGICALADDR,
++		.la = la,
++		.msg = &msg,
++	};
++
++	return slim_do_transfer(&ctrl->ctrl, &txn);
++}
++
++static int qcom_slim_satellite_send(struct qcom_slim_ctrl *ctrl, u8 mc,
++				    u8 *data, u8 len)
++{
++	return qcom_slim_send(ctrl, SLIM_MSG_MT_SRC_REFERRED_USER, mc,
++			      ctrl->adsp_laddr, data, len);
++}
++
++static int qcom_slim_satellite_addr_reply(struct qcom_slim_ctrl *ctrl,
++					  const u8 *request)
++{
++	u8 reply[1 + sizeof(struct slim_eaddr) + 1] = { request[0] };
++	const u8 *ea = request + 1;
++	struct slim_device *sdev;
++	struct device *dev;
++	char name[sizeof("ffff:ffff:ff:ff")];
++
++	/* Qualcomm's query carries the enumeration address least significant first. */
++	snprintf(name, sizeof(name), "%x:%x:%x:%x", get_unaligned_le16(ea + 4),
++		 get_unaligned_le16(ea + 2), ea[1], ea[0]);
++	dev = device_find_child_by_name(ctrl->dev, name);
++	if (dev) {
++		sdev = to_slim_device(dev);
++		if (!slim_get_logical_addr(sdev)) {
++			memcpy(reply + 1, ea, sizeof(struct slim_eaddr));
++			reply[sizeof(reply) - 1] = sdev->laddr;
++		}
++		put_device(dev);
++	}
++	dev_dbg(ctrl->dev, "ADSP address reply for %s: %*ph\n", name,
++		(int)sizeof(reply), reply);
++
++	return qcom_slim_satellite_send(ctrl, QCOM_SLIM_ADDR_REPLY, reply,
++				       sizeof(reply));
++}
++
++static int qcom_slim_broadcast(struct qcom_slim_ctrl *ctrl, u8 mc, u8 *data, u8 len)
++{
++	struct slim_val_inf msg = { .wbuf = data, .num_bytes = len };
++	DEFINE_SLIM_BCAST_TXN(txn, mc, len + 3, SLIM_LA_MANAGER, &msg);
++
++	return slim_do_transfer(&ctrl->ctrl, &txn);
++}
++
++static int qcom_slim_satellite_reconfigure(struct qcom_slim_ctrl *ctrl)
++{
++	bool activate = ctrl->adsp_reconfig == QCOM_SLIM_DEFINE_ACTIVATE;
++	u8 channel = ctrl->adsp_channel;
++	u8 subframe = activate ? EOS_SLIM_SUBFRAME_24_CTRL_32 : EOS_SLIM_SUBFRAME_IDLE;
++	u8 content[] = { channel, 0x83, 0, 4 };
++	u8 definition[] = { channel, EOS_SLIM_PCM_SEGMENT_DIST & 0xff,
++			    EOS_SLIM_PCM_SEGMENT_DIST >> 8, 4 };
++	int ret;
++
++	if (!ctrl->adsp_reconfig)
++		return 0;
++
++	ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_BEGIN_RECONFIGURATION, NULL, 0);
++	if (ret)
++		return ret;
++	ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_NEXT_SUBFRAME_MODE, &subframe, 1);
++	if (ret)
++		return ret;
++	if (activate) {
++		/* Four data slots at offset 28, every 128 slots at 24.576 MHz. */
++		ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_NEXT_DEFINE_CONTENT,
++					 content, sizeof(content));
++		if (ret)
++			return ret;
++		ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_NEXT_ACTIVATE_CHANNEL, &channel, 1);
++		if (ret)
++			return ret;
++		ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_NEXT_DEFINE_CHANNEL,
++					 definition, sizeof(definition));
++	} else {
++		ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_NEXT_REMOVE_CHANNEL, &channel, 1);
++	}
++	if (ret)
++		return ret;
++	ret = qcom_slim_broadcast(ctrl, SLIM_MSG_MC_RECONFIGURE_NOW, NULL, 0);
++	if (!ret) {
++		ctrl->adsp_active = activate;
++		ctrl->adsp_reconfig = 0;
++	}
++	return ret;
++}
++
++static void qcom_slim_satellite_request(struct qcom_slim_ctrl *ctrl, u8 *buf)
++{
++	/* Four data slots with coefficient 3, ISO with exponent 2, and
++	 * frequency-locked 48 kHz presence rate.
++	 */
++	static const u8 mono_pcm[] = { 0x24, 0x20, 0x83 };
++	u8 len = SLIM_HEADER_GET_RL(buf[0]);
++	u8 mc = SLIM_HEADER_GET_MC(buf[1]);
++	u8 port_data[2], ack[2];
++	u8 cmd, bytes;
++	int ret;
++
++	dev_dbg(ctrl->dev, "ADSP satellite message %*ph\n", (int)len, buf);
++	switch (mc) {
++	case QCOM_SLIM_REPORT_SATELLITE:
++		return;
++	case QCOM_SLIM_ADDR_QUERY:
++		if (len >= 4 + sizeof(struct slim_eaddr)) {
++			ret = qcom_slim_satellite_addr_reply(ctrl, buf + 3);
++			if (ret)
++				dev_err(ctrl->dev, "ADSP address reply failed: %d\n", ret);
++		}
++		return;
++	case QCOM_SLIM_DEFINE_ACTIVATE:
++		if (len < 9)
++			return;
++		ack[0] = buf[7];
++		ret = -EINVAL;
++		if (len == 9 && !ctrl->adsp_active &&
++		    !(buf[3] & GENMASK(7, 5)) &&
++		    !memcmp(mono_pcm, buf + 4, sizeof(mono_pcm))) {
++			ctrl->adsp_channel = buf[8];
++			ctrl->adsp_reconfig = mc;
++			ret = 0;
++		}
++		goto send_ack;
++	case QCOM_SLIM_CHAN_CONTROL:
++		if (len < 6)
++			return;
++		ack[0] = buf[4];
++		ret = -EINVAL;
++		if (len == 6 && (buf[3] >> 6) == QCOM_SLIM_CHAN_REMOVE &&
++		    buf[5] == ctrl->adsp_channel) {
++			ctrl->adsp_reconfig = mc;
++			ret = 0;
++		}
++		goto send_ack;
++	case QCOM_SLIM_RECONFIG_NOW:
++		ret = qcom_slim_satellite_reconfigure(ctrl);
++		ack[0] = buf[3];
++		goto send_ack;
++	case QCOM_SLIM_CONNECT_SRC:
++		cmd = SLIM_MSG_MC_CONNECT_SOURCE;
++		bytes = 2;
++		break;
++	case QCOM_SLIM_CONNECT_SINK:
++		cmd = SLIM_MSG_MC_CONNECT_SINK;
++		bytes = 2;
++		break;
++	case QCOM_SLIM_DISCONNECT_PORT:
++		cmd = SLIM_MSG_MC_DISCONNECT_PORT;
++		bytes = 1;
++		break;
++	default:
++		dev_dbg(ctrl->dev, "unhandled ADSP satellite request %#x\n", mc);
++		return;
++	}
++	if (len < 5 + bytes)
++		return;
++
++	port_data[0] = buf[4] & 0x1f;
++	port_data[1] = buf[5];
++	ret = qcom_slim_send(ctrl, SLIM_MSG_MT_CORE, cmd, buf[3], port_data, bytes);
++	ack[0] = buf[4 + bytes];
++send_ack:
++	ack[1] = ret ? 0 : QCOM_SLIM_ACK_SUCCESS;
++	if (ret)
++		dev_dbg(ctrl->dev, "ADSP request %#x failed: %d\n", mc, ret);
++	ret = qcom_slim_satellite_send(ctrl, QCOM_SLIM_GENERIC_ACK, ack, sizeof(ack));
++	if (ret)
++		dev_err(ctrl->dev, "ADSP port response failed: %d\n", ret);
++}
++
++static void qcom_slim_adsp_present(struct qcom_slim_ctrl *ctrl, u8 laddr)
++{
++	/* Qualcomm satellite magic, message version and protocol version. */
++	u8 capability[] = { 0xd9, 0xc5, 1, 1 };
++	int ret;
++
++	ctrl->adsp_laddr = laddr;
++	ret = qcom_slim_satellite_send(ctrl, QCOM_SLIM_MASTER_CAPABILITY,
++				       capability, sizeof(capability));
++	if (ret)
++		dev_err(ctrl->dev, "ADSP capability transfer failed: %d\n", ret);
++}
++
+ static void qcom_slim_rxwq(struct work_struct *work)
+ {
+ 	u8 buf[SLIM_MSGQ_BUF_LEN];
+@@ -463,6 +720,13 @@ static void qcom_slim_rxwq(struct work_struct *work)
+ 			if (ret < 0)
+ 				dev_err(ctrl->dev, "assign laddr failed:%d\n",
+ 					ret);
++			else if (ctrl->eos_adsp && ea.manf_id == 0x0217 &&
++				 ea.prod_code == 1 && ea.dev_index == QCOM_SLIM_ADSP_INDEX &&
++				 ea.instance == 0)
++				qcom_slim_adsp_present(ctrl, laddr);
++		} else if (ctrl->eos_adsp && ctrl->adsp_laddr != SLIM_LA_MANAGER &&
++			   buf[2] == ctrl->adsp_laddr) {
++			qcom_slim_satellite_request(ctrl, buf);
+ 		} else {
+ 			dev_err(ctrl->dev, "unexpected message:mc:%x, mt:%x\n",
+ 				mc, mt);
+@@ -470,21 +734,42 @@ static void qcom_slim_rxwq(struct work_struct *work)
+ 	}
+ }
+ 
+-static void qcom_slim_prg_slew(struct platform_device *pdev,
+-				struct qcom_slim_ctrl *ctrl)
++static void qcom_slim_prg_slew(struct platform_device *pdev)
+ {
+-	if (!ctrl->slew_reg) {
+-		/* SLEW RATE register for this SLIMbus */
+-		ctrl->slew_reg = devm_platform_ioremap_resource_byname(pdev, "slew");
+-		if (IS_ERR(ctrl->slew_reg))
+-			return;
++	struct resource *res;
++	void __iomem *slew_reg;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "slew");
++	if (!res)
++		return;
++
++	/* The SLIMbus pad slew register sits inside the TLMM pinctrl resource. */
++	slew_reg = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!slew_reg) {
++		dev_warn(&pdev->dev, "failed to map SLIMbus slew register\n");
++		return;
+ 	}
+ 
+-	writel_relaxed(1, ctrl->slew_reg);
++	writel_relaxed(1, slew_reg);
+ 	/* Make sure SLIMbus-slew rate enabling goes through */
+ 	wmb();
+ }
+ 
++static void qcom_slim_init_bam(void __iomem *bam)
++{
++	u32 ctrl = readl(bam + SLIM_BAM_CTRL);
++
++	/* Preserve DMA pipes when firmware has already initialized the BAM. */
++	if (ctrl & SLIM_BAM_ENABLE)
++		return;
++
++	writel(ctrl | SLIM_BAM_RESET, bam + SLIM_BAM_CTRL);
++	writel(ctrl & ~SLIM_BAM_RESET, bam + SLIM_BAM_CTRL);
++	writel((ctrl & ~SLIM_BAM_RESET) | SLIM_BAM_ENABLE, bam + SLIM_BAM_CTRL);
++	writel(0x8000, bam + SLIM_BAM_DESC_THRESHOLD);
++	writel(SLIM_BAM_DEFAULT_CONFIG, bam + SLIM_BAM_CONFIG);
++}
++
+ static int qcom_slim_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_slim_ctrl *ctrl;
+@@ -516,12 +801,23 @@ static int qcom_slim_probe(struct platform_device *pdev)
+ 	sctrl = &ctrl->ctrl;
+ 	sctrl->dev = &pdev->dev;
+ 	ctrl->dev = &pdev->dev;
++	ctrl->eos_adsp = of_machine_is_compatible("nokia,eos");
++	ctrl->adsp_laddr = SLIM_LA_MANAGER;
+ 	platform_set_drvdata(pdev, ctrl);
+ 	dev_set_drvdata(ctrl->dev, ctrl);
+ 
+ 	ctrl->base = devm_platform_ioremap_resource_byname(pdev, "ctrl");
+ 	if (IS_ERR(ctrl->base))
+ 		return PTR_ERR(ctrl->base);
++	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "bam")) {
++		ctrl->bam = devm_platform_ioremap_resource_byname(pdev, "bam");
++		if (IS_ERR(ctrl->bam))
++			return PTR_ERR(ctrl->bam);
++		ctrl->bam_clk = devm_clk_get(&pdev->dev, "bam");
++		if (IS_ERR(ctrl->bam_clk))
++			return dev_err_probe(&pdev->dev, PTR_ERR(ctrl->bam_clk),
++					     "failed to get BAM clock\n");
++	}
+ 
+ 	sctrl->set_laddr = qcom_set_laddr;
+ 	sctrl->xfer_msg = qcom_xfer_msg;
+@@ -530,11 +826,6 @@ static int qcom_slim_probe(struct platform_device *pdev)
+ 	ctrl->tx.sl_sz = SLIM_MSGQ_BUF_LEN;
+ 	ctrl->rx.n = QCOM_RX_MSGS;
+ 	ctrl->rx.sl_sz = SLIM_MSGQ_BUF_LEN;
+-	ctrl->wr_comp = kcalloc(QCOM_TX_MSGS, sizeof(struct completion *),
+-				GFP_KERNEL);
+-	if (!ctrl->wr_comp)
+-		return -ENOMEM;
+-
+ 	spin_lock_init(&ctrl->rx.lock);
+ 	spin_lock_init(&ctrl->tx.lock);
+ 	INIT_WORK(&ctrl->wd, qcom_slim_rxwq);
+@@ -550,7 +841,7 @@ static int qcom_slim_probe(struct platform_device *pdev)
+ 	sctrl->a_framer = &ctrl->framer;
+ 	sctrl->clkgear = SLIM_MAX_CLK_GEAR;
+ 
+-	qcom_slim_prg_slew(pdev, ctrl);
++	qcom_slim_prg_slew(pdev);
+ 
+ 	ret = devm_request_irq(&pdev->dev, ctrl->irq, qcom_slim_interrupt,
+ 				IRQF_TRIGGER_HIGH, "qcom_slim_irq", ctrl);
+@@ -566,6 +857,11 @@ static int qcom_slim_probe(struct platform_device *pdev)
+ 	ret = clk_prepare_enable(ctrl->rclk);
+ 	if (ret)
+ 		goto err_rclk_enable_failed;
++	ret = clk_prepare_enable(ctrl->bam_clk);
++	if (ret)
++		goto err_bam_clk_enable_failed;
++	if (ctrl->bam)
++		qcom_slim_init_bam(ctrl->bam);
+ 
+ 	ctrl->tx.base = devm_kcalloc(&pdev->dev, ctrl->tx.n, ctrl->tx.sl_sz,
+ 				     GFP_KERNEL);
+@@ -588,6 +884,12 @@ static int qcom_slim_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 
++	pm_runtime_use_autosuspend(&pdev->dev);
++	pm_runtime_set_autosuspend_delay(&pdev->dev, QCOM_SLIM_AUTOSUSPEND);
++	pm_runtime_set_active(&pdev->dev);
++	pm_runtime_mark_last_busy(&pdev->dev);
++	pm_runtime_enable(&pdev->dev);
++
+ 	ver = readl_relaxed(ctrl->base);
+ 	/* Version info in 16 MSbits */
+ 	ver >>= 16;
+@@ -606,18 +908,17 @@ static int qcom_slim_probe(struct platform_device *pdev)
+ 		ctrl->base + FRM_CFG);
+ 	writel(MGR_CFG_ENABLE, ctrl->base + MGR_CFG);
+ 	writel(1, ctrl->base + INTF_CFG);
++	/* The legacy LPASS satellite uses the manager's ported generic device. */
++	if (ctrl->eos_adsp)
++		writel(PGD_CFG_ENABLE, ctrl->base + CFG_PORT(PGD_CFG, ver));
+ 	writel(1, ctrl->base + CFG_PORT(COMP_CFG, ver));
+ 
+-	pm_runtime_use_autosuspend(&pdev->dev);
+-	pm_runtime_set_autosuspend_delay(&pdev->dev, QCOM_SLIM_AUTOSUSPEND);
+-	pm_runtime_set_active(&pdev->dev);
+-	pm_runtime_mark_last_busy(&pdev->dev);
+-	pm_runtime_enable(&pdev->dev);
+-
+ 	dev_dbg(ctrl->dev, "QCOM SB controller is up:ver:0x%x!\n", ver);
+ 	return 0;
+ 
+ err:
++	clk_disable_unprepare(ctrl->bam_clk);
++err_bam_clk_enable_failed:
+ 	clk_disable_unprepare(ctrl->rclk);
+ err_rclk_enable_failed:
+ 	clk_disable_unprepare(ctrl->hclk);
+@@ -633,6 +934,7 @@ static void qcom_slim_remove(struct platform_device *pdev)
+ 
+ 	pm_runtime_disable(&pdev->dev);
+ 	slim_unregister_controller(&ctrl->ctrl);
++	clk_disable_unprepare(ctrl->bam_clk);
+ 	clk_disable_unprepare(ctrl->rclk);
+ 	clk_disable_unprepare(ctrl->hclk);
+ 	destroy_workqueue(ctrl->rxwq);
+@@ -654,6 +956,7 @@ static int qcom_slim_runtime_suspend(struct device *device)
+ 		dev_err(device, "clk pause not entered:%d", ret);
+ 	} else {
+ 		disable_irq(ctrl->irq);
++		clk_disable_unprepare(ctrl->bam_clk);
+ 		clk_disable_unprepare(ctrl->hclk);
+ 		clk_disable_unprepare(ctrl->rclk);
+ 	}
+diff --git a/drivers/slimbus/slimbus.h b/drivers/slimbus/slimbus.h
+index 00a7f1125..615c576bf 100644
+--- a/drivers/slimbus/slimbus.h
++++ b/drivers/slimbus/slimbus.h
+@@ -53,6 +53,7 @@
+ 
+ /* Clock pause Reconfiguration messages */
+ #define SLIM_MSG_MC_BEGIN_RECONFIGURATION        0x40
++#define SLIM_MSG_MC_NEXT_SUBFRAME_MODE		0x45
+ #define SLIM_MSG_MC_NEXT_PAUSE_CLOCK             0x4A
+ #define SLIM_MSG_MC_NEXT_DEFINE_CHANNEL          0x50
+ #define SLIM_MSG_MC_NEXT_DEFINE_CONTENT          0x51
+diff --git a/drivers/slimbus/stream.c b/drivers/slimbus/stream.c
+index 863ab3075..c3f0ef4c9 100644
+--- a/drivers/slimbus/stream.c
++++ b/drivers/slimbus/stream.c
+@@ -165,7 +165,7 @@ static int slim_deactivate_remove_channel(struct slim_stream_runtime *stream,
+ 	u8 wbuf[1];
+ 	struct slim_val_inf msg = {0, 1, NULL, wbuf, NULL};
+ 	u8 mc = SLIM_MSG_MC_NEXT_DEACTIVATE_CHANNEL;
+-	DEFINE_SLIM_LDEST_TXN(txn, mc, 5, stream->dev->laddr, &msg);
++	DEFINE_SLIM_BCAST_TXN(txn, mc, 4, SLIM_LA_MANAGER, &msg);
+ 	int ret;
+ 
+ 	wbuf[0] = port->ch.id;
+@@ -206,13 +206,20 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
+ {
+ 	struct slim_controller *ctrl = rt->dev->ctrl;
+ 	struct slim_port *port;
+-	int num_ports, i, port_id, prrate;
++	int num_ports, i, port_id, prrate, ret;
+ 
+ 	if (rt->ports) {
+ 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
+ 		return -EINVAL;
+ 	}
+ 
++	prrate = slim_get_prate_code(cfg->rate);
++	if (prrate < 0) {
++		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
++			cfg->rate);
++		return prrate;
++	}
++
+ 	num_ports = hweight32(cfg->port_mask);
+ 	rt->ports = kcalloc(num_ports, sizeof(*port), GFP_KERNEL);
+ 	if (!rt->ports)
+@@ -223,13 +230,6 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
+ 	rt->bps = cfg->bps;
+ 	rt->direction = cfg->direction;
+ 
+-	prrate = slim_get_prate_code(cfg->rate);
+-	if (prrate < 0) {
+-		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
+-			cfg->rate);
+-		return prrate;
+-	}
+-
+ 	if (cfg->rate % ctrl->a_framer->superfreq) {
+ 		/*
+ 		 * data rate not exactly multiple of super frame,
+@@ -261,7 +261,15 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
+ 		else
+ 			port->direction = SLIM_PORT_SOURCE;
+ 
+-		slim_connect_port_channel(rt, port);
++		ret = slim_connect_port_channel(rt, port);
++		if (ret) {
++			while (i)
++				slim_disconnect_port(rt, &rt->ports[--i]);
++			kfree(rt->ports);
++			rt->ports = NULL;
++			rt->num_ports = 0;
++			return ret;
++		}
+ 		i++;
+ 	}
+ 
+@@ -276,7 +284,7 @@ static int slim_define_channel_content(struct slim_stream_runtime *stream,
+ 	u8 wbuf[4];
+ 	struct slim_val_inf msg = {0, 4, NULL, wbuf, NULL};
+ 	u8 mc = SLIM_MSG_MC_NEXT_DEFINE_CONTENT;
+-	DEFINE_SLIM_LDEST_TXN(txn, mc, 8, stream->dev->laddr, &msg);
++	DEFINE_SLIM_BCAST_TXN(txn, mc, 7, SLIM_LA_MANAGER, &msg);
+ 
+ 	wbuf[0] = port->ch.id;
+ 	wbuf[1] = port->ch.prrate;
+@@ -311,7 +319,7 @@ static int slim_define_channel(struct slim_stream_runtime *stream,
+ 	u8 wbuf[4];
+ 	struct slim_val_inf msg = {0, 4, NULL, wbuf, NULL};
+ 	u8 mc = SLIM_MSG_MC_NEXT_DEFINE_CHANNEL;
+-	DEFINE_SLIM_LDEST_TXN(txn, mc, 8, stream->dev->laddr, &msg);
++	DEFINE_SLIM_BCAST_TXN(txn, mc, 7, SLIM_LA_MANAGER, &msg);
+ 
+ 	port->ch.seg_dist = slim_get_segdist_code(stream->ratem);
+ 
+@@ -335,7 +343,7 @@ static int slim_activate_channel(struct slim_stream_runtime *stream,
+ 	u8 wbuf[1];
+ 	struct slim_val_inf msg = {0, 1, NULL, wbuf, NULL};
+ 	u8 mc = SLIM_MSG_MC_NEXT_ACTIVATE_CHANNEL;
+-	DEFINE_SLIM_LDEST_TXN(txn, mc, 5, stream->dev->laddr, &msg);
++	DEFINE_SLIM_BCAST_TXN(txn, mc, 4, SLIM_LA_MANAGER, &msg);
+ 
+ 	txn.msg->num_bytes = 1;
+ 	txn.msg->wbuf = wbuf;
+@@ -382,14 +390,20 @@ int slim_stream_enable(struct slim_stream_runtime *stream)
+ 	for (i = 0; i < stream->num_ports; i++) {
+ 		struct slim_port *port = &stream->ports[i];
+ 
+-		slim_define_channel(stream, port);
+-		slim_define_channel_content(stream, port);
++		ret = slim_define_channel(stream, port);
++		if (ret)
++			return ret;
++		ret = slim_define_channel_content(stream, port);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	for (i = 0; i < stream->num_ports; i++) {
+ 		struct slim_port *port = &stream->ports[i];
+ 
+-		slim_activate_channel(stream, port);
++		ret = slim_activate_channel(stream, port);
++		if (ret)
++			return ret;
+ 		port->state = SLIM_PORT_CONFIGURED;
+ 	}
+ 	txn.mc = SLIM_MSG_MC_RECONFIGURE_NOW;

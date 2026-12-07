@@ -1,0 +1,52 @@
+#!/bin/sh
+# Active audio output router for Nokia Lumia 1020 (TFA9887 Speaker vs BlueALSA A2DP)
+set -u
+STATE=/run/lumia-audio-route
+CMD="${1:-get}"
+ARG2="${2:-}"
+
+bt_connected() {
+    pidof bluetoothd >/dev/null 2>&1 && pidof bluealsa >/dev/null 2>&1 || return 1
+    bluetoothctl devices Connected 2>/dev/null | grep -q "^Device "
+}
+
+get_route() {
+    local r="speaker"
+    [ -f "$STATE" ] && r="$(cat "$STATE" 2>/dev/null | head -n1)"
+    if [ "$r" = "bt" ] && ! bt_connected; then
+        r="speaker"
+    fi
+    [ "$r" != "bt" ] && r="speaker"
+    echo "$r"
+}
+
+case "$CMD" in
+    get)
+        get_route
+        ;;
+    set)
+        if [ "$ARG2" = "bt" ]; then
+            if ! bt_connected; then
+                echo "ERR: no Bluetooth audio device connected" >&2
+                exit 1
+            fi
+            echo "bt" > "$STATE"
+            echo "bt"
+        else
+            echo "speaker" > "$STATE"
+            echo "speaker"
+        fi
+        ;;
+    mpv-args)
+        r="$(get_route)"
+        if [ "$r" = "bt" ]; then
+            echo "--ao=alsa --audio-device=alsa/bluealsa --audio-buffer=0.4"
+        else
+            echo "--ao=alsa --audio-device=alsa/hw:0,2 --audio-channels=stereo --audio-samplerate=48000 --alsa-buffer-time=150000 --audio-buffer=0.4"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 get|set <speaker|bt>|mpv-args" >&2
+        exit 1
+        ;;
+esac

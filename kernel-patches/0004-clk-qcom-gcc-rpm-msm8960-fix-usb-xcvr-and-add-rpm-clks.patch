@@ -1,0 +1,116 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 04/19] clk: qcom: msm8960: Drop USB xcvr CLK_SET_RATE_GATE and complete RPM clocks
+
+1. Drop CLK_SET_RATE_GATE from usb_hs1_xcvr_src in gcc-msm8960.c so the
+   USB HS PHY clock rate can be updated cleanly when handed over already
+   enabled by UEFI.
+2. Complete MSM8960 RPM clock entries in clk-rpm.c (including RPM_CXO_CLK
+   marked CLK_IS_CRITICAL plus APPS/Daytona/SFAB/CFPB/SFPB/EBI1 fabric
+   clocks) so RPM does not power-collapse CXO and fabrics when RIVA WCNSS
+   or USB votes are active.
+
+Upstream candidate: linux-clk / linux-arm-msm.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/clk/qcom/clk-rpm.c b/drivers/clk/qcom/clk-rpm.c
+index 9da034f8f..31e295704 100644
+--- a/drivers/clk/qcom/clk-rpm.c
++++ b/drivers/clk/qcom/clk-rpm.c
+@@ -124,6 +124,11 @@ static int clk_rpm_handoff(struct clk_rpm *r)
+ 		r->rpm_clk_id == QCOM_RPM_CXO_BUFFERS)
+ 		return 0;
+ 
++	/* CXO/PXO are simple on/off resources */
++	if (r->rpm_clk_id == QCOM_RPM_CXO_CLK ||
++	    r->rpm_clk_id == QCOM_RPM_PXO_CLK)
++		value = 1;
++
+ 	ret = qcom_rpm_write(r->rpm, QCOM_RPM_ACTIVE_STATE,
+ 			     r->rpm_clk_id, &value, 1);
+ 	if (ret)
+@@ -480,6 +485,49 @@ static const struct rpm_clk_desc rpm_clk_apq8064 = {
+ 	.num_clks = ARRAY_SIZE(apq8064_clks),
+ };
+ 
++/*
++ * MSM8960 CXO (19.2 MHz) RPM vote. Windows Phone UEFI leaves the APPS CXO
++ * request at 0, so once a remote processor (e.g. RIVA) drops its own CXO
++ * vote the RPM may shut down CXO underneath the APPS processor. Keep an
++ * always-on APPS vote for CXO (active + sleep).
++ */
++static struct clk_rpm clk_rpm_cxo_clk = {
++	.rpm_clk_id = QCOM_RPM_CXO_CLK,
++	.rate = 19200000,
++	.hw.init = &(struct clk_init_data){
++		.ops = &clk_rpm_fixed_ops,
++		.name = "cxo_clk",
++		.parent_data = gcc_cxo,
++		.num_parents = ARRAY_SIZE(gcc_cxo),
++		.flags = CLK_IS_CRITICAL,
++	},
++};
++
++static struct clk_rpm *msm8960_clks[] = {
++	[RPM_CXO_CLK] = &clk_rpm_cxo_clk,
++	[RPM_APPS_FABRIC_CLK] = &clk_rpm_afab_clk,
++	[RPM_APPS_FABRIC_A_CLK] = &clk_rpm_afab_a_clk,
++	[RPM_CFPB_CLK] = &clk_rpm_cfpb_clk,
++	[RPM_CFPB_A_CLK] = &clk_rpm_cfpb_a_clk,
++	[RPM_DAYTONA_FABRIC_CLK] = &clk_rpm_daytona_clk,
++	[RPM_DAYTONA_FABRIC_A_CLK] = &clk_rpm_daytona_a_clk,
++	[RPM_EBI1_CLK] = &clk_rpm_ebi1_clk,
++	[RPM_EBI1_A_CLK] = &clk_rpm_ebi1_a_clk,
++	[RPM_MM_FABRIC_CLK] = &clk_rpm_mmfab_clk,
++	[RPM_MM_FABRIC_A_CLK] = &clk_rpm_mmfab_a_clk,
++	[RPM_MMFPB_CLK] = &clk_rpm_mmfpb_clk,
++	[RPM_MMFPB_A_CLK] = &clk_rpm_mmfpb_a_clk,
++	[RPM_SYS_FABRIC_CLK] = &clk_rpm_sfab_clk,
++	[RPM_SYS_FABRIC_A_CLK] = &clk_rpm_sfab_a_clk,
++	[RPM_SFPB_CLK] = &clk_rpm_sfpb_clk,
++	[RPM_SFPB_A_CLK] = &clk_rpm_sfpb_a_clk,
++};
++
++static const struct rpm_clk_desc rpm_clk_msm8960 = {
++	.clks = msm8960_clks,
++	.num_clks = ARRAY_SIZE(msm8960_clks),
++};
++
+ static struct clk_rpm *ipq806x_clks[] = {
+ 	[RPM_APPS_FABRIC_CLK] = &clk_rpm_afab_clk,
+ 	[RPM_APPS_FABRIC_A_CLK] = &clk_rpm_afab_a_clk,
+@@ -508,6 +556,7 @@ static const struct of_device_id rpm_clk_match_table[] = {
+ 	{ .compatible = "qcom,rpmcc-msm8660", .data = &rpm_clk_msm8660 },
+ 	{ .compatible = "qcom,rpmcc-apq8060", .data = &rpm_clk_msm8660 },
+ 	{ .compatible = "qcom,rpmcc-apq8064", .data = &rpm_clk_apq8064 },
++	{ .compatible = "qcom,rpmcc-msm8960", .data = &rpm_clk_msm8960 },
+ 	{ .compatible = "qcom,rpmcc-ipq806x", .data = &rpm_clk_ipq806x },
+ 	{ }
+ };
+@@ -565,8 +614,12 @@ static int rpm_clk_probe(struct platform_device *pdev)
+ 		rpm_clks[i]->rpm_cc = rcc;
+ 
+ 		ret = clk_rpm_handoff(rpm_clks[i]);
+-		if (ret)
+-			goto err;
++		if (ret) {
++			/* Never let one rejected vote take down every RPM clock */
++			dev_warn(&pdev->dev, "handoff of %s failed: %d\n",
++				 rpm_clks[i]->hw.init->name, ret);
++			ret = 0;
++		}
+ 	}
+ 
+ 	for (i = 0; i < num_clks; i++) {
+diff --git a/drivers/clk/qcom/gcc-msm8960.c b/drivers/clk/qcom/gcc-msm8960.c
+index 9ddce11db..c776c7d16 100644
+--- a/drivers/clk/qcom/gcc-msm8960.c
++++ b/drivers/clk/qcom/gcc-msm8960.c
+@@ -2155,7 +2155,6 @@ static struct clk_rcg usb_hs1_xcvr_src = {
+ 			.parent_data = gcc_pxo_pll8,
+ 			.num_parents = ARRAY_SIZE(gcc_pxo_pll8),
+ 			.ops = &clk_rcg_ops,
+-			.flags = CLK_SET_RATE_GATE,
+ 		},
+ 	}
+ };

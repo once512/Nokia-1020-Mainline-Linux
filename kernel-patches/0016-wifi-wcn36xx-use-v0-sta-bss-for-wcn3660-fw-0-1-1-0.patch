@@ -1,0 +1,63 @@
+From: once512 <352397908+once512@users.noreply.github.com>
+Subject: [PATCH 16/19] wifi: wcn36xx: Use v0 STA/BSS config messages for WCN3660 firmware 0.1.1.0
+
+Nokia Lumia MSM8960 WCN3660 firmware version 0.1.1.0 uses the original
+v0 HAL STA/BSS message layout (just like firmware 1.2.2.24). Sending v1
+messages causes association/BSS configuration failures.
+
+Add wcn36xx_uses_v0_sta_bss() matching (rf_id == RF_IRIS_WCN3660 &&
+fw == 0.1.1.0) in addition to 1.2.2.24.
+
+Verified live on Nokia Lumia 1020: 5 GHz WPA2 association + 48 MiB
+continuous download with 0 SHA-256 mismatches.
+Upstream candidate: linux-wireless / ath.
+
+Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
+---
+diff --git a/drivers/net/wireless/ath/wcn36xx/smd.c b/drivers/net/wireless/ath/wcn36xx/smd.c
+index 2cf86fc3f..51e1f0323 100644
+--- a/drivers/net/wireless/ath/wcn36xx/smd.c
++++ b/drivers/net/wireless/ath/wcn36xx/smd.c
+@@ -1554,6 +1554,14 @@ static int wcn36xx_smd_config_sta_v0(struct wcn36xx *wcn,
+ 	return wcn36xx_smd_send_and_wait(wcn, msg.header.len);
+ }
+ 
++static bool wcn36xx_uses_v0_sta_bss(struct wcn36xx *wcn)
++{
++	/* Lumia's WCN3660 firmware also uses the original STA and BSS layout. */
++	return wcn36xx_is_fw_version(wcn, 1, 2, 2, 24) ||
++	       (wcn->rf_id == RF_IRIS_WCN3660 &&
++		wcn36xx_is_fw_version(wcn, 0, 1, 1, 0));
++}
++
+ int wcn36xx_smd_config_sta(struct wcn36xx *wcn, struct ieee80211_vif *vif,
+ 			   struct ieee80211_sta *sta)
+ {
+@@ -1561,10 +1569,10 @@ int wcn36xx_smd_config_sta(struct wcn36xx *wcn, struct ieee80211_vif *vif,
+ 
+ 	mutex_lock(&wcn->hal_mutex);
+ 
+-	if (!wcn36xx_is_fw_version(wcn, 1, 2, 2, 24))
+-		ret = wcn36xx_smd_config_sta_v1(wcn, vif, sta);
+-	else
++	if (wcn36xx_uses_v0_sta_bss(wcn))
+ 		ret = wcn36xx_smd_config_sta_v0(wcn, vif, sta);
++	else
++		ret = wcn36xx_smd_config_sta_v1(wcn, vif, sta);
+ 
+ 	if (ret) {
+ 		wcn36xx_err("Sending hal_config_sta failed\n");
+@@ -1888,10 +1896,10 @@ int wcn36xx_smd_config_bss(struct wcn36xx *wcn, struct ieee80211_vif *vif,
+ 
+ 	mutex_lock(&wcn->hal_mutex);
+ 
+-	if (!wcn36xx_is_fw_version(wcn, 1, 2, 2, 24))
+-		ret = wcn36xx_smd_config_bss_v1(wcn, vif, sta, bssid, update);
+-	else
++	if (wcn36xx_uses_v0_sta_bss(wcn))
+ 		ret = wcn36xx_smd_config_bss_v0(wcn, vif, sta, bssid, update);
++	else
++		ret = wcn36xx_smd_config_bss_v1(wcn, vif, sta, bssid, update);
+ 
+ 	if (ret) {
+ 		wcn36xx_err("Sending hal_config_bss failed\n");

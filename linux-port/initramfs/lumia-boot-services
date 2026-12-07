@@ -1,0 +1,95 @@
+#!/bin/sh
+
+# Independent hardware initialization after the initramfs mounts /run and /dev.
+module_dir=/lib/modules/lumia
+audio_remoteproc=/sys/bus/platform/devices/28400000.remoteproc/remoteproc
+radio_remoteproc=/sys/bus/platform/devices/3200800.riva-pil/remoteproc
+
+load_modules() {
+    while read -r name options; do
+        [ -d "/sys/module/$(echo "$name" | tr - _)" ] && continue
+        if [ -n "$options" ]; then
+            insmod "$module_dir/$name.ko" "$options" || return
+        else
+            insmod "$module_dir/$name.ko" || return
+        fi
+    done < "$module_dir/$1.modules"
+}
+
+start_audio() {
+    load_modules audio || return
+    set -- "$audio_remoteproc"/remoteproc*/state
+    [ -f "$1" ] || return 1
+    if ! grep -qx running "$1"; then
+        echo start > "$1" || return
+    fi
+    for delay in 1 2 3 4 5 6 7 8; do
+        if [ -c /dev/snd/pcmC0D0c ] && [ -c /dev/snd/pcmC0D2p ]; then
+            amixer -c 0 cset 'name=MultiMedia1 Mixer SLIMBUS_0_TX' 1 >/dev/null || return
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+start_wireless() {
+    load_modules wireless || return
+    for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        if [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/bluetooth/hci0 ] &&
+           grep -qx running "$radio_remoteproc"/remoteproc*/state; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+start_peripherals() {
+    ok=0
+    for mod in lumia-rmi-f1a leds-nokia-eos-mansell ois-nokia-eos-lc898111a usb_f_hid; do
+        [ -f "$module_dir/$mod.ko" ] || continue
+        [ -d "/sys/module/$(echo "$mod" | tr - _)" ] && { ok=$((ok + 1)); continue; }
+        if insmod "$module_dir/$mod.ko"; then
+            ok=$((ok + 1))
+        fi
+    done
+    mkdir -p /srv/usb-isos
+    [ "$ok" -gt 0 ]
+}
+
+{
+    echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+    echo "alpine=$(cat /etc/alpine-release)"
+    echo "kernel=$(uname -r)"
+    if start_audio; then
+        echo "[AUDIO] ALSA capture and protected speaker ready"
+        touch /run/lumia-audio-ready
+        if [ -x /usr/local/bin/lumia-nokia-boot ]; then
+            echo "[SPLASH] Playing Nokia Connecting People boot animation + Nokia Tune"
+            /usr/local/bin/lumia-nokia-boot
+        fi
+    else
+        echo "[AUDIO] Initialization failed"
+    fi
+    if start_wireless; then
+        echo "[RADIO] WCN3660 Wi-Fi and Bluetooth ready"
+        touch /run/lumia-radio-ready
+        if [ -x /usr/local/bin/lumia-bt-start ]; then
+            echo "[BT] Starting BlueZ + BlueALSA A2DP audio service"
+            /usr/local/bin/lumia-bt-start >/run/lumia-bt-boot.log 2>&1 &
+        fi
+    else
+        echo "[RADIO] Initialization failed"
+    fi
+    if start_peripherals; then
+        echo "[PERIPH] Capacitive F1A + Mansell Flash + LC898111A OIS ready"
+        touch /run/lumia-peripherals-ready
+    fi
+    if [ -x /usr/local/bin/lumia-desktop-start ] && [ -x /usr/local/bin/lumia-shell ]; then
+        echo "[DESKTOP] Starting Sway (pixman 2D) + Lumia Qt6 Pure-Black Shell"
+        /usr/local/bin/lumia-desktop-start >/run/lumia-desktop-boot.log 2>&1 &
+    fi
+    printf 'usb_at_completion='
+    cat /sys/class/udc/*/state 2>/dev/null
+} 2>&1 | tee /run/lumia-services.log

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Step TFA9887 CoolFlux protected speaker volume safely (range 185..240)
+DELTA="${1:-5}"
+CUR="$(amixer -c 0 cget 'name=Speaker Playback Volume' 2>/dev/null | awk -F= '/: values=/{print $2; exit}')"
+[ -z "$CUR" ] && CUR=227
+NEW=$((CUR + DELTA))
+[ "$NEW" -lt 185 ] && NEW=185
+[ "$NEW" -gt 240 ] && NEW=240
+amixer -c 0 cset 'name=Speaker Playback Volume' "$NEW" >/dev/null 2>&1 || true

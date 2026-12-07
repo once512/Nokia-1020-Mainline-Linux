@@ -1,0 +1,37 @@
+#!/bin/sh
+# Bottom left capacitive Back button:
+# 1) Wake screen if off
+# 2) Close virtual keyboard if open
+# 3) Close foreground 3rd-party app (NEVER kills lumia-shell!)
+# 4) Otherwise send SIGUSR2 to lumia-shell to return to Home Tiles
+export XDG_RUNTIME_DIR=/run/lumia-xdg
+export SWAYSOCK="$(ls /run/lumia-xdg/sway-ipc.*.sock 2>/dev/null | head -n1)"
+export WAYLAND_DISPLAY="$(ls /run/lumia-xdg/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n1 | xargs -r basename)"
+export QT_QPA_PLATFORM=wayland
+
+[ -f /run/lumia-screen-off ] && { /usr/local/bin/lumia-screen-toggle; exit 0; }
+
+if pidof wvkbd-mobintl >/dev/null 2>&1; then
+    killall wvkbd-mobintl 2>/dev/null || true
+    exit 0
+fi
+
+# Self-heal if lumia-shell is somehow not running
+if ! pidof lumia-shell >/dev/null 2>&1; then
+    nohup /usr/local/bin/lumia-shell </dev/null >/run/lumia-shell.log 2>&1 &
+    exit 0
+fi
+
+if [ -n "$SWAYSOCK" ]; then
+    FOCUSED_APP="$(swaymsg -t get_tree 2>/dev/null | awk '
+        /"focused": true/ { f=1 }
+        f && /"app_id":/ { gsub(/.*"app_id": *"/, ""); gsub(/".*/, ""); print; exit }
+    ')"
+    if [ -n "$FOCUSED_APP" ] && [ "$FOCUSED_APP" != "lumia-shell" ] && [ "$FOCUSED_APP" != "null" ]; then
+        swaymsg kill >/dev/null 2>&1 || true
+        swaymsg '[app_id="lumia-shell"] focus' >/dev/null 2>&1 || true
+        exit 0
+    fi
+fi
+
+killall -USR2 lumia-shell 2>/dev/null || true

@@ -1,0 +1,180 @@
+#!/bin/busybox sh
+#
+# /init - Minimal Mainline Linux 6.12 Bring-Up Initramfs for Nokia Lumia 1020 (RM-875 / eos)
+#
+# Provides:
+#   - Live status & hardware inventory banner on AMOLED simple-framebuffer (/dev/tty0)
+#   - USB Gadget Composite (ConfigFS):
+#       * CDC-ECM Ethernet (usb0 = 172.16.42.1/24 + udhcpd + telnetd on port 23)
+#       * CDC-ACM Serial Console (/dev/ttyGS0 -> interactive root /bin/sh on host /dev/ttyACM0!)
+#
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+# Install busybox applet symlinks only on fresh initramfs (preserve real binaries on persistent XFS root)
+[ -e /bin/mount ] || /bin/busybox --install -s /bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /run /tmp /mnt/efiesp
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+
+hostname lumia1020-eos
+
+# Redirect stdout/stderr to AMOLED framebuffer console if available (keep Tux logo!)
+if [ -c /dev/tty0 ]; then
+    exec </dev/tty0 >/dev/tty0 2>&1
+    printf '\033[9;0]\033[14;0]\n'
+fi
+
+echo "=============================================="
+echo "  NOKIA LUMIA 1020 (RM-875 / eos)"
+echo "  MAINLINE LINUX $(uname -r) ($(uname -m))"
+echo "=============================================="
+echo ""
+echo "[CPU] $(grep -m1 'model name\|Hardware\|Processor' /proc/cpuinfo)"
+echo "[SMP] Online CPUs: $(cat /sys/devices/system/cpu/online 2>/dev/null)"
+echo "[MEM] $(grep -m1 MemTotal /proc/meminfo) | $(grep -m1 MemAvailable /proc/meminfo)"
+echo "[FS ] $(df -h / 2>/dev/null | tail -n1)"
+echo "[FB ] $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) $(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)bpp"
+echo ""
+
+# Check eMMC & I2C & Input devices
+echo "[MMC] Block devices:"
+ls /dev/mmcblk* 2>/dev/null | sed 's/^/  /' || echo "  (none yet)"
+echo "[I2C] Buses: $(ls /dev/i2c-* 2>/dev/null | tr '\n' ' ')"
+echo "[INP] Inputs: $(grep -H '' /sys/class/input/input*/name 2>/dev/null | sed 's|.*/input\([0-9]*\)/name:|in\1=|' | tr '\n' ' ')"
+echo "[IIO] Sensors: $(grep -H '' /sys/bus/iio/devices/iio:device*/name 2>/dev/null | sed 's|.*/iio:device\([0-9]*\)/name:|iio\1=|' | tr '\n' ' ')"
+echo ""
+
+# Configure USB Gadget Composite (CDC-ECM Ethernet + CDC-ACM Serial)
+setup_usb_gadget() {
+    G=/sys/kernel/config/usb_gadget/lumia1020
+    if [ ! -d /sys/kernel/config/usb_gadget ]; then
+        echo "[USB] configfs usb_gadget not available!"
+        return 1
+    fi
+
+    mkdir -p "$G"
+    echo 0x1d6b > "$G/idVendor"   # Linux Foundation
+    echo 0x0104 > "$G/idProduct"  # Multifunction Composite Gadget
+    echo 0x0100 > "$G/bcdDevice"
+    echo 0x0200 > "$G/bcdUSB"
+
+    mkdir -p "$G/strings/0x409"
+    echo "RM-875-EOS-LINUX"      > "$G/strings/0x409/serialnumber"
+    echo "Nokia/Mainline"        > "$G/strings/0x409/manufacturer"
+    echo "Lumia 1020 Linux 6.12" > "$G/strings/0x409/product"
+
+    mkdir -p "$G/configs/c.1/strings/0x409"
+    echo "ECM+ACM" > "$G/configs/c.1/strings/0x409/configuration"
+    echo 500       > "$G/configs/c.1/MaxPower"
+
+    # Function 1: CDC-ECM Ethernet (native Linux usbnet, zero driver needed!)
+    mkdir -p "$G/functions/ecm.usb0"
+    echo "02:10:20:89:60:01" > "$G/functions/ecm.usb0/dev_addr"
+    echo "02:10:20:89:60:02" > "$G/functions/ecm.usb0/host_addr"
+    ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/"
+
+    # Function 2: CDC-ACM Serial Console (/dev/ttyGS0 <-> host /dev/ttyACM0)
+    mkdir -p "$G/functions/acm.GS0"
+    ln -s "$G/functions/acm.GS0" "$G/configs/c.1/"
+
+    # Wait briefly for ChipIdea UDC to register
+    UDC=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+        [ -n "$UDC" ] && break
+        sleep 0.3
+    done
+
+    if [ -z "$UDC" ]; then
+        echo "[USB] ERROR: No UDC found in /sys/class/udc!"
+        return 1
+    fi
+
+    echo "$UDC" > "$G/UDC"
+    echo "[USB] Bound Composite Gadget (ECM + ACM) to UDC: $UDC"
+    return 0
+}
+
+if setup_usb_gadget; then
+    # Bring up usb0 network interface
+    sleep 0.5
+    ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up
+    ip link set usb0 up 2>/dev/null || ifconfig usb0 up
+    ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up
+
+    # Start udhcpd so Linux host gets 172.16.42.2 automatically
+    cat > /tmp/udhcpd.conf <<'EOF'
+start 172.16.42.2
+end   172.16.42.20
+interface usb0
+opt subnet 255.255.255.0
+opt lease 86400
+lease_file /tmp/udhcpd.leases
+EOF
+    touch /tmp/udhcpd.leases
+    udhcpd /tmp/udhcpd.conf &
+
+    # Start TCP shell listener on 172.16.42.1:2323 via busybox nc (and telnetd if built-in)
+    if busybox --list | grep -qx telnetd; then
+        telnetd -l /bin/sh -b 172.16.42.1:23 &
+    fi
+    (
+        while true; do
+            nc -l -s 172.16.42.1 -p 2323 -e /bin/sh 2>/dev/null
+            sleep 0.2
+        done
+    ) &
+    echo "[NET] usb0 = 172.16.42.1/24  (TCP shell :2323)"
+
+    # Start interactive root shell loop on USB ACM serial (/dev/ttyGS0 <-> host /dev/ttyACM0)
+    (
+        while true; do
+            if [ -c /dev/ttyGS0 ]; then
+                setsid /bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            fi
+            sleep 0.5
+        done
+    ) &
+    echo "[ACM] Interactive root shell ready on /dev/ttyGS0 (host /dev/ttyACM0)"
+fi
+
+# Bring up native DRM/KMS display stack (MDP4 + DSI Command Mode + Samsung Tanya AMOLED)
+# Loaded after USB Gadget so recovery shell is always up first.
+if [ -f /lib/modules/msm.ko ]; then
+    insmod /lib/modules/drm_exec.ko 2>/dev/null || true
+    insmod /lib/modules/gpu-sched.ko 2>/dev/null || true
+    insmod /lib/modules/panel-nokia-eos-tanya.ko 2>/dev/null || true
+    if insmod /lib/modules/msm.ko fbdev=1 2>/dev/null; then
+        echo "[DRM] Native MDP4 + DSI0 + Samsung Tanya AMOLED active (/dev/dri/card0, msmdrmfb)"
+        for b in /sys/class/backlight/*; do
+            [ -d "$b" ] && echo "[BL ] $(basename "$b"): $(cat "$b/brightness")/$(cat "$b/max_brightness")"
+        done
+    fi
+fi
+
+if [ -x /sbin/lumia-boot-services ]; then
+    /sbin/lumia-boot-services
+fi
+
+echo ""
+echo "=== USB / MMC / PMIC DMESG ==="
+dmesg | grep -iE 'usb|ci_hdrc|ulpi|phy|udc|mmc|pm8921|rpm|rmi4|i2c' | tail -n 18
+echo "=================================="
+echo "MAINLINE LINUX IS ALIVE ON LUMIA 1020!"
+echo "Connect from Linux host:"
+echo "  1) telnet 172.16.42.1"
+echo "  2) screen /dev/ttyACM0 115200"
+
+# Keep PID 1 alive forever with interactive shell on tty0
+while true; do
+    /bin/sh
+    sleep 1
+done
