@@ -1,0 +1,265 @@
+#!/bin/sh
+# Nokia Lumia 1020 RetroArch + FreeJ2ME-Plus Launcher (Adreno 225 GLES 2.0 + Wayland)
+# Usage:
+#   lumia-game-play <rom-or-jar-path> [portrait|landscape]
+#   lumia-game-play --builtin <2048|mrboom> [portrait|landscape]
+#   lumia-game-play --menu
+set -u
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/lumia-xdg}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+export HOME="/root"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/jvm/java-1.8-openjdk/bin"
+if [ -f /usr/local/lib/liblumia_renameat2.so ]; then
+    export LD_PRELOAD="/usr/local/lib/liblumia_renameat2.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+
+# Resolve libretro core across Debian Multiarch (/usr/lib/arm-linux-gnueabihf/libretro) and /usr/lib/libretro
+CORE_DIR="/usr/lib/arm-linux-gnueabihf/libretro"
+[ -d "$CORE_DIR" ] || CORE_DIR="/usr/lib/libretro"
+find_core() {
+    for c in "$@"; do
+        [ -f "/usr/lib/libretro/$c" ] && { echo "/usr/lib/libretro/$c"; return 0; }
+        [ -f "/usr/lib/arm-linux-gnueabihf/libretro/$c" ] && { echo "/usr/lib/arm-linux-gnueabihf/libretro/$c"; return 0; }
+    done
+    return 1
+}
+ASSETS_DIR="/usr/share/games/retroarch/assets"
+[ -d "$ASSETS_DIR" ] || ASSETS_DIR="/usr/share/retroarch/assets"
+
+# Ensure only one game instance (and no orphan FreeJ2ME Java child) runs and ALSA/BlueALSA is free
+if killall -q retroarch 2>/dev/null; then
+    sleep 0.25
+fi
+pkill -f freej2me_plus-lr.jar 2>/dev/null || true
+if [ -S /run/lumia-mpv.sock ]; then
+    printf '{"command":["set_property","pause",true]}\n' | socat - UNIX-CONNECT:/run/lumia-mpv.sock >/dev/null 2>&1 || true
+fi
+
+MODE="rom"
+TARGET="${1:-}"
+ORIENT="${2:-portrait}"
+
+if [ "$TARGET" = "--builtin" ]; then
+    MODE="builtin"
+    TARGET="${2:-2048}"
+    ORIENT="${3:-portrait}"
+elif [ "$TARGET" = "--menu" ] || [ -z "$TARGET" ]; then
+    MODE="menu"
+    ORIENT="${2:-portrait}"
+fi
+
+CORE=""
+OVERLAY="/usr/share/retroarch/overlays/lumia/lumia-handheld-portrait.cfg"
+IS_J2ME=0
+VP_X=0
+VP_Y=20
+VP_W=768
+VP_H=576
+LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/retropad.cfg"
+
+if [ "$MODE" = "builtin" ]; then
+    case "$TARGET" in
+        2048)
+            CORE="$(find_core 2048_libretro.so)"
+            VP_X=0; VP_Y=18; VP_W=600; VP_H=600
+            ;;
+        mrboom)
+            CORE="$(find_core mrboom_libretro.so)"
+            VP_X=0; VP_Y=20; VP_W=768; VP_H=576
+            ;;
+        *)
+            echo "Unknown builtin game: $TARGET" >&2
+            exit 1
+            ;;
+    esac
+elif [ "$MODE" = "rom" ]; then
+    EXT=$(printf '%s' "${TARGET##*.}" | tr '[:upper:]' '[:lower:]')
+    case "$EXT" in
+        jar|jad)
+            CORE="$(find_core freej2me_plus_libretro.so)"
+            OVERLAY="/usr/share/retroarch/overlays/lumia/lumia-j2me-portrait.cfg"
+            IS_J2ME=1
+            VP_X=0; VP_Y=12; VP_W=480; VP_H=640
+            ;;
+        gba)
+            CORE="$(find_core gpsp_libretro.so mgba_libretro.so)"
+            VP_X=0; VP_Y=44; VP_W=768; VP_H=512
+            LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/gba.cfg"
+            ;;
+        gb|gbc)
+            CORE="$(find_core gambatte_libretro.so)"
+            VP_X=0; VP_Y=20; VP_W=640; VP_H=576
+            LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/gameboy.cfg"
+            ;;
+        nes|fds)
+            CORE="$(find_core fceumm_libretro.so nestopia_libretro.so quicknes_libretro.so)"
+            VP_X=0; VP_Y=20; VP_W=768; VP_H=576
+            LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/nes.cfg"
+            ;;
+        sfc|smc)
+            CORE="$(find_core snes9x_libretro.so bsnes_mercury_balanced_libretro.so bsnes_libretro.so)"
+            VP_X=0; VP_Y=20; VP_W=768; VP_H=576
+            LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/snes.cfg"
+            ;;
+        md|gen|smd|sms|gg)
+            CORE="$(find_core genesis_plus_gx_libretro.so)"
+            VP_X=0; VP_Y=20; VP_W=768; VP_H=576
+            LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/retropad.cfg"
+            ;;
+        cue|chd|pbp|bin|iso)
+            CORE="$(find_core mednafen_psx_libretro.so)"
+            VP_X=0; VP_Y=20; VP_W=768; VP_H=576
+            LANDSCAPE_OV="/usr/share/retroarch/overlays/flat/psx.cfg"
+            ;;
+        *)
+            echo "Unsupported ROM extension: .$EXT" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+mkdir -p /root/.config/retroarch/system \
+         /root/.config/retroarch/saves \
+         /root/.config/retroarch/states \
+         /root/.config/retroarch/config \
+         /root/.config/retroarch/screenshots
+
+# Ensure FreeJ2ME-Plus default 240x320 true-color core options exist
+if [ "$IS_J2ME" -eq 1 ]; then
+    OPT_DIR="/root/.config/retroarch/config/FreeJ2ME-Plus"
+    mkdir -p "$OPT_DIR"
+    if [ ! -f "$OPT_DIR/FreeJ2ME-Plus.opt" ]; then
+        cat > "$OPT_DIR/FreeJ2ME-Plus.opt" <<'EOF'
+freej2me_resolution = "240x320"
+freej2me_fps = "60"
+freej2me_sound = "on"
+freej2me_midifont = "off"
+freej2me_numsynths = "1"
+freej2me_phone = "Nokia"
+freej2me_backlightcolor = "Disabled"
+freej2me_analog_as_keypad = "off"
+EOF
+    fi
+fi
+
+# Choose video driver: Adreno 225 GLES2 ("gl") when GPU render node is present, else "sdl2"
+VIDEO_DRV="gl"
+if [ ! -e /dev/dri/renderD128 ]; then
+    VIDEO_DRV="sdl2"
+fi
+
+# Choose audio driver & output route (respects lumia-audio-route speaker vs Bluetooth A2DP):
+# - FreeJ2ME-Plus outputs audio directly via Java javax.sound (ALSA default),
+#   so RetroArch must use "null" to avoid holding hw:0,2 exclusively and deadlocking Java!
+# - For all native libretro cores, use threaded ALSA ("alsathread") with 192ms buffer:
+#   TFA9887 CoolFlux amp engage (lumia-maximus) takes ~40ms over I2C, so RetroArch's
+#   default 64ms blocking ALSA buffer XRUN-loops and stalls FPS to ~8fps; 192ms alsathread
+#   keeps pcmC0D2p continuously RUNNING at full 60fps with zero XRUNs and smooth audio!
+ROUTE="$(/usr/local/bin/lumia-audio-route get 2>/dev/null || echo speaker)"
+AUDIO_DRV="alsathread"
+AUDIO_DEV="default"
+if [ "$IS_J2ME" -eq 1 ]; then
+    AUDIO_DRV="null"
+    AUDIO_DEV=""
+elif [ "$ROUTE" = "bt" ]; then
+    AUDIO_DRV="alsathread"
+    AUDIO_DEV="bluealsa"
+fi
+
+CFG="/run/lumia-retroarch.cfg"
+ROTATION=0
+ASPECT_IDX=23
+# RetroArch 1.20 ASPECT_RATIO_CUSTOM adds (vp_height - custom_vp->height) * (1.0 - vp_bias_y)
+# on top of OpenGL y = full_height - (custom_vp->y + custom_vp->height).
+# Setting BIAS_Y=1.000000 zeroes that extra offset so custom_viewport_y is exact top-edge pixels!
+BIAS_Y="1.000000"
+OV_PATH="$OVERLAY"
+OV_OPACITY="0.92"
+
+if [ "$MODE" = "menu" ]; then
+    ASPECT_IDX=22
+    BIAS_Y="0.500000"
+elif [ "$ORIENT" = "landscape" ] && [ "$IS_J2ME" -eq 0 ]; then
+    ROTATION=1
+    ASPECT_IDX=22
+    BIAS_Y="0.500000"
+    OV_PATH="$LANDSCAPE_OV"
+    OV_OPACITY="0.65"
+fi
+
+cat > "$CFG" <<EOF
+video_driver = "${VIDEO_DRV}"
+video_context_driver = "wayland"
+video_fullscreen = "true"
+video_windowed_fullscreen = "true"
+video_vsync = "true"
+video_smooth = "false"
+video_rotation = "${ROTATION}"
+video_aspect_ratio_auto = "false"
+aspect_ratio_index = "${ASPECT_IDX}"
+video_viewport_bias_x = "0.500000"
+video_viewport_bias_y = "${BIAS_Y}"
+custom_viewport_x = "${VP_X}"
+custom_viewport_y = "${VP_Y}"
+custom_viewport_width = "${VP_W}"
+custom_viewport_height = "${VP_H}"
+video_allow_rotate = "true"
+video_threaded = "true"
+video_font_enable = "true"
+video_font_size = "20.000000"
+fps_show = "true"
+fps_update_interval = "30"
+
+audio_driver = "${AUDIO_DRV}"
+audio_device = "${AUDIO_DEV}"
+audio_out_rate = "48000"
+audio_latency = "192"
+audio_sync = "true"
+audio_rate_control = "true"
+audio_max_timing_skew = "0.080000"
+audio_volume = "2.000000"
+
+menu_driver = "ozone"
+desktop_menu_enable = "false"
+ozone_menu_color_theme = "0"
+menu_pointer_enable = "true"
+menu_mouse_enable = "true"
+menu_show_load_content_animation = "false"
+
+input_driver = "wayland"
+input_overlay_enable = "true"
+input_overlay = "${OV_PATH}"
+input_overlay_opacity = "${OV_OPACITY}"
+input_overlay_auto_rotate = "false"
+input_overlay_hide_in_menu = "true"
+input_overlay_enable_autopreferred = "false"
+input_overlay_scale_landscape = "1.000000"
+input_overlay_scale_portrait = "1.000000"
+input_overlay_show_inputs = "2"
+input_quit_gamepad_combo = "0"
+input_exit_emulator = "escape"
+quit_press_twice = "false"
+config_save_on_exit = "false"
+
+system_directory = "/root/.config/retroarch/system"
+savefile_directory = "/root/.config/retroarch/saves"
+savestate_directory = "/root/.config/retroarch/states"
+rgui_config_directory = "/root/.config/retroarch/config"
+screenshot_directory = "/root/.config/retroarch/screenshots"
+libretro_directory = "${CORE_DIR}"
+libretro_info_path = "/usr/share/libretro/info"
+overlay_directory = "/usr/share/retroarch/overlays"
+joypad_autoconfig_dir = "/usr/share/retroarch/autoconfig"
+assets_directory = "${ASSETS_DIR}"
+rgui_browser_directory = "/srv/media/games"
+EOF
+
+LOG="/tmp/lumia-retroarch.log"
+if [ "$MODE" = "menu" ]; then
+    exec /usr/bin/retroarch -v -c "$CFG" >"$LOG" 2>&1
+elif [ "$MODE" = "builtin" ]; then
+    exec /usr/bin/retroarch -v -c "$CFG" -L "$CORE" >"$LOG" 2>&1
+else
+    exec /usr/bin/retroarch -v -c "$CFG" -L "$CORE" "$TARGET" >"$LOG" 2>&1
+fi

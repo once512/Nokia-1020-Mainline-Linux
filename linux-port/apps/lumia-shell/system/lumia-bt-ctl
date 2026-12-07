@@ -13,7 +13,7 @@ CMD="${1:-status}"
 ARG2="${2:-}"
 
 ensure_bt() {
-    if ! pidof bluetoothd >/dev/null 2>&1 || ! pidof bluealsa >/dev/null 2>&1; then
+    if ! pidof bluetoothd >/dev/null 2>&1 || { ! pidof bluealsad >/dev/null 2>&1 && ! pidof bluealsa >/dev/null 2>&1; }; then
         /usr/local/bin/lumia-bt-start
     fi
 }

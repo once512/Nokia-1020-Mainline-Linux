@@ -60,7 +60,7 @@ start_peripherals() {
 
 {
     echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
-    echo "alpine=$(cat /etc/alpine-release)"
+    echo "os=$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '\"')"
     echo "kernel=$(uname -r)"
     if start_audio; then
         echo "[AUDIO] ALSA capture and protected speaker ready"

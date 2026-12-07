@@ -6,9 +6,14 @@ set -u
 mkdir -p /dev/shm
 mountpoint -q /dev/shm 2>/dev/null || mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 
-# 1. Start eudev so libinput recognizes touchscreen & all hardware buttons
-if ! pgrep -x udevd >/dev/null 2>&1; then
-    nohup /sbin/udevd --daemon </dev/null >/dev/null 2>&1
+# 1. Start udevd (systemd-udevd on Debian, eudev on Alpine) so libinput sees touch & keys
+if ! pgrep -x systemd-udevd >/dev/null 2>&1 && ! pgrep -x udevd >/dev/null 2>&1; then
+    for u in /usr/lib/systemd/systemd-udevd /lib/systemd/systemd-udevd /sbin/udevd; do
+        if [ -x "$u" ]; then
+            nohup "$u" --daemon </dev/null >/dev/null 2>&1
+            break
+        fi
+    done
 fi
 udevadm trigger --type=subsystems --action=add 2>/dev/null || true
 udevadm trigger --type=devices --action=add 2>/dev/null || true
@@ -22,8 +27,13 @@ killall -9 lumia-shell sway seatd 2>/dev/null || true
 rm -rf /run/lumia-xdg /run/seatd.sock
 sleep 0.3
 
-# 3. Start seatd detached
-nohup /usr/bin/seatd -g root </dev/null >/run/seatd.log 2>&1 &
+# 3. Start seatd detached (/usr/sbin/seatd on Debian, /usr/bin/seatd on Alpine)
+for sd in /usr/sbin/seatd /usr/bin/seatd; do
+    if [ -x "$sd" ]; then
+        nohup "$sd" -g root </dev/null >/run/seatd.log 2>&1 &
+        break
+    fi
+done
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ -S /run/seatd.sock ] && break
     sleep 0.2
@@ -46,7 +56,7 @@ rm -f /run/lumia-screen-off
 [ -n "$BL" ] && echo 140 > "$BL" 2>/dev/null || true
 
 # 5. Launch Sway with Adreno 225 GLES2 GPU acceleration (auto-fallback to pixman 2D)
-if [ -c /dev/dri/renderD128 ] && [ -e /usr/lib/dri/msm_dri.so ]; then
+if [ -c /dev/dri/renderD128 ] && { [ -e /usr/lib/arm-linux-gnueabihf/dri/msm_dri.so ] || [ -e /usr/lib/dri/msm_dri.so ]; }; then
     WLR_RENDERER=gles2 WLR_DRM_NO_MODIFIERS=1 \
         nohup /usr/bin/sway -c /etc/lumia/sway.conf </dev/null >/run/lumia-sway.log 2>&1 &
     SPID=$!

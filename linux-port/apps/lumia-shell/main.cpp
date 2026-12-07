@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QEventPoint>
 #include <QFile>
@@ -42,6 +43,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -54,12 +56,14 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#if !defined(__GLIBC__)
 /* Alpine v3.24 qt6-qtbase 6.11.1 references renameat2(2), which musl 1.2.6-r3
  * does not export yet; bridge directly to Linux 6.12 native SYS_renameat2. */
 extern "C" int renameat2(int olddirfd, const char *oldpath,
                          int newdirfd, const char *newpath, unsigned int flags) {
     return (int)::syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, flags);
 }
+#endif
 
 static int g_sig_fd[2] = {-1, -1};
 
@@ -1279,6 +1283,7 @@ public:
         m_stack->addWidget(buildUsbRescuePage()); // 4: USB ConfigFS Rescue Toolbox
         m_stack->addWidget(buildMusicPage());     // 5: Pure-Black Music Player + Bluetooth A2DP
         m_stack->addWidget(buildVideoPage());     // 6: Wayland AMOLED Video Cinema (mpv)
+        m_stack->addWidget(buildGamesPage());     // 7: Adreno 225 Retro Gaming Hub (J2ME + RetroArch)
         vbox->addWidget(m_stack, 1);
 
         vbox->addWidget(buildDockBar());
@@ -1312,6 +1317,7 @@ public:
         refreshIsoList();
         refreshMusicLibrary();
         refreshVideoLibrary();
+        refreshGameLibrary();
         refreshAudioBtState();
         refreshTelemetry();
     }
@@ -1348,6 +1354,9 @@ private slots:
         } else if (idx == 6) {
             refreshVideoLibrary();
             refreshAudioBtState();
+        } else if (idx == 7) {
+            refreshGameLibrary();
+            refreshAudioBtState();
         }
         refreshTelemetry();
     }
@@ -1377,7 +1386,15 @@ private slots:
                 m_lblAudioBanner->setText(QString("当前声音输出: %1\n蓝牙状态: %2").arg(routeDesc).arg(btDesc));
             }
             if (m_lblVideoRoute) {
-                m_lblVideoRoute->setText(QString("渲染: Wayland wlshm 2D (NEON 加速)  |  音频: %1").arg(routeDesc));
+                QString gpuTag = QFile::exists("/dev/dri/renderD128")
+                    ? "Adreno 225 GLES 2.0 (FD220)" : "Wayland wlshm 2D (NEON)";
+                m_lblVideoRoute->setText(QString("渲染: %1  |  音频: %2").arg(gpuTag).arg(routeDesc));
+            }
+            if (m_lblGameBanner) {
+                QString gpuTag = QFile::exists("/dev/dri/renderD128")
+                    ? "Adreno 225 GLES 2.0 (FD220)" : "SDL2 软件渲染";
+                m_lblGameBanner->setText(QString("GPU 加速: %1  |  音频: %2\n核心: FreeJ2ME-Plus (.jar) · gpSP/mGBA · FCEUmm · Gambatte · bSNES · PSX")
+                    .arg(gpuTag).arg(routeDesc));
             }
             auto styleOut = [](QPushButton *b, bool act) {
                 if (!b) return;
@@ -1693,6 +1710,101 @@ private slots:
         }
     }
 
+    /* ================= Stage 3C: Adreno 225 Retro Gaming Hub ================= */
+    static QString gameExtTag(const QString &ext) {
+        if (ext == "jar" || ext == "jad") return "[J2ME]";
+        if (ext == "gba")                 return "[GBA]";
+        if (ext == "gb" || ext == "gbc")  return "[GBC]";
+        if (ext == "nes" || ext == "fds") return "[FC]";
+        if (ext == "sfc" || ext == "smc") return "[SFC]";
+        if (ext == "chd" || ext == "pbp" || ext == "cue" || ext == "iso" || ext == "bin")
+            return "[PS1]";
+        return QString();
+    }
+
+    void refreshGameLibrary() {
+        if (!m_gameList) return;
+        QString curPath;
+        if (auto *cur = m_gameList->currentItem())
+            curPath = cur->data(Qt::UserRole).toString();
+        m_gameList->clear();
+
+        QDir base("/srv/media/games");
+        if (!base.exists()) base.mkpath(".");
+
+        struct GameEntry { QString tag; QString name; QString path; qint64 size; };
+        QVector<GameEntry> entries;
+        QDirIterator it("/srv/media/games", QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            QFileInfo fi = it.fileInfo();
+            QString ext = fi.suffix().toLower();
+            QString tag = gameExtTag(ext);
+            if (tag.isEmpty()) continue;
+            entries.append({tag, fi.fileName(), fi.absoluteFilePath(), fi.size()});
+        }
+        std::sort(entries.begin(), entries.end(), [](const GameEntry &a, const GameEntry &b) {
+            if (a.tag != b.tag) return a.tag < b.tag;
+            return a.name.toLower() < b.name.toLower();
+        });
+
+        int restore = -1;
+        for (int i = 0; i < entries.size(); ++i) {
+            const auto &e = entries[i];
+            QString szStr = (e.size >= 1024 * 1024)
+                ? QString::number(e.size / (1024.0 * 1024.0), 'f', 1) + " MB"
+                : QString::number(qMax<qint64>(1, e.size / 1024)) + " KB";
+            auto *item = new QListWidgetItem(
+                QString("%1  %2  (%3)").arg(e.tag, e.name, szStr), m_gameList);
+            item->setData(Qt::UserRole, e.path);
+            if (e.path == curPath) restore = i;
+        }
+        if (entries.isEmpty()) {
+            auto *empty = new QListWidgetItem(
+                "(/srv/media/games/ 暂无 ROM，可拷入 .jar/.gba/.nes/.gbc/.sfc/.chd)", m_gameList);
+            empty->setFlags(Qt::NoItemFlags);
+        } else {
+            m_gameList->setCurrentRow(restore >= 0 ? restore : 0);
+        }
+    }
+
+    void launchBuiltinGame(const QString &coreId, const QString &title) {
+        stopMusic(false);
+        QString orient = m_gameLandscape ? "landscape" : "portrait";
+        QProcess::startDetached("/usr/local/bin/lumia-game-play", {"--builtin", coreId, orient});
+        if (m_lblGameLog) {
+            m_lblGameLog->setText(QString("正在启动 %1（Adreno 225 GLES 2.0 · %2）...")
+                .arg(title, m_gameLandscape ? "横屏" : "竖屏专属手柄"));
+        }
+    }
+
+    void launchGamePath(const QString &path, const QString &label) {
+        if (path.isEmpty() || !QFile::exists(path)) {
+            if (m_lblGameLog) m_lblGameLog->setText("未找到游戏文件: " + path);
+            return;
+        }
+        stopMusic(false);
+        QString ext = QFileInfo(path).suffix().toLower();
+        bool isJ2me = (ext == "jar" || ext == "jad");
+        QString orient = (m_gameLandscape && !isJ2me) ? "landscape" : "portrait";
+        QProcess::startDetached("/usr/local/bin/lumia-game-play", {path, orient});
+        if (m_lblGameLog) {
+            m_lblGameLog->setText(QString("正在启动 %1（%2）...")
+                .arg(label, isJ2me ? "诺基亚经典 T9 键盘" : (m_gameLandscape ? "横屏模式" : "竖屏掌机模式")));
+        }
+    }
+
+    void playSelectedGame() {
+        if (!m_gameList) return;
+        auto *cur = m_gameList->currentItem();
+        QString path = cur ? cur->data(Qt::UserRole).toString() : QString();
+        if (path.isEmpty() || !QFile::exists(path)) {
+            if (m_lblGameLog) m_lblGameLog->setText("请先选中一个 ROM / .JAR 文件，或点上方快捷开玩。");
+            return;
+        }
+        launchGamePath(path, QFileInfo(path).fileName());
+    }
+
     void switchUsbSubTab(int subIdx) {
         if (!m_usbSubStack) return;
         subIdx = qBound(0, subIdx, 1);
@@ -1897,7 +2009,7 @@ private slots:
         refreshUsbState();
 
         // Update home live tiles
-        m_tileHw->setSubtitle(QString("CPU %1°C · 电量 %2% · XFS 空余 %3G")
+        m_tileHw->setSubtitle(QString("CPU %1°C · 电量 %2% · 余 %3G")
             .arg(s.maxSocTempC).arg(s.batCap >= 0 ? s.batCap : 0).arg(s.xfsFreeGb, 0, 'f', 1));
         QString usbSub;
         if (!m_curUsbImg.isEmpty()) {
@@ -2054,14 +2166,14 @@ private:
 
         m_tileMusic  = new MetroTile("音乐播放", "TFA9887 外放 / 蓝牙 A2DP", QColor("#00AEEF"), MetroTile::Music);
         auto *tVideo = new MetroTile("视频播放", "AMOLED 影院 · mpv wlshm", QColor("#00A859"), MetroTile::Video);
-        auto *tGames = new MetroTile("怀旧游戏", "Java J2ME / 掌机", QColor("#D80073"), MetroTile::Games);
+        auto *tGames = new MetroTile("怀旧游戏", "J2ME · GBA · FC · Adreno 225", QColor("#D80073"), MetroTile::Games);
         auto *tTerm  = new MetroTile("终端 (foot)", "Wayland 命令行", QColor("#5C6B82"), MetroTile::Terminal);
         auto *tSet   = new MetroTile("快捷设置", "亮度·音量·Wi-Fi·电源", QColor("#0097A7"), MetroTile::Settings);
         m_tileHw     = new MetroTile("硬件监控", "6 路测温 · PM8921", QColor("#7B4DFF"), MetroTile::Hardware);
 
         connect(m_tileMusic, &MetroTile::clicked, this, [this]() { switchPage(5); });
         connect(tVideo, &MetroTile::clicked, this, [this]() { switchPage(6); });
-        connect(tGames, &MetroTile::clicked, this, [this]() { openToolHub("games"); });
+        connect(tGames, &MetroTile::clicked, this, [this]() { switchPage(7); });
         connect(tTerm,  &MetroTile::clicked, this, []() {
             QProcess::startDetached("/usr/bin/foot", {});
         });
@@ -3039,6 +3151,159 @@ private:
         return page;
     }
 
+    QWidget *buildGamesPage() {
+        auto *page = new QWidget();
+        auto *vb = new QVBoxLayout(page);
+        vb->setContentsMargins(16, 10, 16, 14);
+        vb->setSpacing(11);
+
+        // Header
+        auto *hdrRow = new QHBoxLayout();
+        auto *title = new QLabel("怀旧游戏厅 (Adreno 225)");
+        title->setStyleSheet("font-size: 30px; font-weight: bold; color: #FF2E93;");
+        auto *btnBack = new QPushButton("← 主屏");
+        btnBack->setFixedWidth(124);
+        btnBack->setStyleSheet("background:#11151E; color:#C4CCD8; border:1px solid #2A3242; border-radius:8px; padding:8px 10px; font-size:18px; font-weight:bold;");
+        connect(btnBack, &QPushButton::clicked, this, [this]() { switchPage(0); });
+        hdrRow->addWidget(title, 1);
+        hdrRow->addWidget(btnBack);
+        vb->addLayout(hdrRow);
+
+        // GPU & Cores Banner
+        m_lblGameBanner = new QLabel("GPU 加速: Adreno 225 GLES 2.0 (FD220)  |  音频: TFA9887 外放\n核心: FreeJ2ME-Plus (.jar) · gpSP/mGBA · FCEUmm · Gambatte · bSNES · PSX");
+        m_lblGameBanner->setStyleSheet(
+            "font-size: 16px; color: #FFD0EA; background:#190812; "
+            "padding: 10px 12px; border-radius: 8px; border: 1px solid #5C183E;");
+        m_lblGameBanner->setWordWrap(true);
+        vb->addWidget(m_lblGameBanner);
+
+        // Hero Native C++/Qt6 Game: Nokia Bounce Classic HD
+        auto *bBounce = new QPushButton("●  诺基亚 Bounce 小红球 · 原生 C++/Qt6 60fps 重制 (10 关)");
+        bBounce->setMinimumHeight(66);
+        bBounce->setStyleSheet(
+            "QPushButton { background:#2A0810; color:#FFE8EC; border:2px solid #FF3B5C; "
+            "border-radius:10px; padding:10px 12px; font-size:20px; font-weight:bold; } "
+            "QPushButton:pressed { background:#FF3B5C; color:#000000; }");
+        connect(bBounce, &QPushButton::clicked, this, [this]() {
+            stopMusic(false);
+            QProcess::startDetached("/usr/local/bin/lumia-bounce", {});
+            if (m_lblGameLog) m_lblGameLog->setText("正在启动原生 C++/Qt6《诺基亚 Bounce 经典小红球》（横屏 60fps）...");
+        });
+        vb->addWidget(bBounce);
+
+        // Instant Play Built-in Row
+        auto *quickRow = new QHBoxLayout();
+        quickRow->setSpacing(10);
+        auto makeQuick = [](const QString &txt, const QString &bg, const QString &bd, const QString &fg) {
+            auto *b = new QPushButton(txt);
+            b->setMinimumHeight(74);
+            b->setStyleSheet(QString(
+                "QPushButton { background:%1; color:%3; border:2px solid %2; "
+                "border-radius:10px; padding:8px 6px; font-size:18px; font-weight:bold; } "
+                "QPushButton:pressed { background:%2; color:#000000; }").arg(bg, bd, fg));
+            return b;
+        };
+        auto *bSnake = makeQuick("诺基亚贪吃蛇\n(.JAR J2ME)", "#091E2D", "#00AEEF", "#D6F4FF");
+        auto *bBoom  = makeQuick("经典炸弹人\n(Mr.Boom)",     "#230D1B", "#FF2E93", "#FFD6EA");
+        auto *b2048  = makeQuick("2048 益智\n(内置核心)",      "#201809", "#F0A30A", "#FFEAB8");
+        connect(bSnake, &QPushButton::clicked, this, [this]() {
+            launchGamePath("/srv/media/games/j2me/Nokia_Snake_Classic_240x320.jar", "诺基亚贪吃蛇 (.jar)");
+        });
+        connect(bBoom, &QPushButton::clicked, this, [this]() {
+            launchBuiltinGame("mrboom", "经典炸弹人 (Mr.Boom)");
+        });
+        connect(b2048, &QPushButton::clicked, this, [this]() {
+            launchBuiltinGame("2048", "2048 益智");
+        });
+        quickRow->addWidget(bSnake, 1);
+        quickRow->addWidget(bBoom,  1);
+        quickRow->addWidget(b2048,  1);
+        vb->addLayout(quickRow);
+
+        // Orientation Selector (Portrait AMOLED Handheld/T9 vs Landscape 90°)
+        auto *oriRow = new QHBoxLayout();
+        oriRow->setSpacing(10);
+        auto *bPort = new QPushButton("竖屏专属手柄 / 诺基亚 T9");
+        auto *bLand = new QPushButton("横屏全屏 (GBA / FC / SFC)");
+        const QString gOn  = "QPushButton { background:#2A0B1D; color:#FF8AC4; border:2px solid #FF2E93; border-radius:8px; padding:11px 6px; font-size:17px; font-weight:bold; }";
+        const QString gOff = "QPushButton { background:#11151D; color:#9EA8B8; border:1px solid #252E3F; border-radius:8px; padding:11px 6px; font-size:17px; font-weight:bold; }";
+        bPort->setStyleSheet(gOn);
+        bLand->setStyleSheet(gOff);
+        connect(bPort, &QPushButton::clicked, this, [this, bPort, bLand, gOn, gOff]() {
+            m_gameLandscape = false;
+            bPort->setStyleSheet(gOn);
+            bLand->setStyleSheet(gOff);
+        });
+        connect(bLand, &QPushButton::clicked, this, [this, bPort, bLand, gOn, gOff]() {
+            m_gameLandscape = true;
+            bPort->setStyleSheet(gOff);
+            bLand->setStyleSheet(gOn);
+        });
+        oriRow->addWidget(bPort, 1);
+        oriRow->addWidget(bLand, 1);
+        vb->addLayout(oriRow);
+
+        // ROM Library Header
+        auto *libRow = new QHBoxLayout();
+        auto *libHdr = new QLabel("本地游戏库 (/srv/media/games/)");
+        libHdr->setStyleSheet("font-size: 20px; font-weight: bold; color: #FFFFFF;");
+        auto *bRef = new QPushButton("刷新列表");
+        bRef->setFixedWidth(120);
+        bRef->setStyleSheet("background:#141822; color:#C4CCD8; border:1px solid #2A3242; border-radius:8px; padding:8px 8px; font-size:17px; font-weight:bold;");
+        connect(bRef, &QPushButton::clicked, this, &LumiaShell::refreshGameLibrary);
+        libRow->addWidget(libHdr, 1);
+        libRow->addWidget(bRef);
+        vb->addLayout(libRow);
+
+        m_gameList = new QListWidget();
+        connect(m_gameList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) {
+            playSelectedGame();
+        });
+        vb->addWidget(m_gameList, 1);
+
+        // Action Row: Primary Launch CTA + RetroArch Ozone Menu
+        auto *actRow = new QHBoxLayout();
+        actRow->setSpacing(10);
+        auto *bPlay = new QPushButton("▶  启动选中游戏");
+        bPlay->setMinimumHeight(66);
+        bPlay->setStyleSheet(
+            "QPushButton { background:#A30056; color:#FFFFFF; border:2px solid #FF2E93; "
+            "border-radius:10px; padding:12px; font-size:22px; font-weight:bold; } "
+            "QPushButton:pressed { background:#FF2E93; color:#000000; }");
+        connect(bPlay, &QPushButton::clicked, this, &LumiaShell::playSelectedGame);
+
+        auto *bMenu = new QPushButton("RetroArch\n高级菜单");
+        bMenu->setMinimumHeight(66);
+        bMenu->setFixedWidth(168);
+        bMenu->setStyleSheet(
+            "QPushButton { background:#111622; color:#C8D4E6; border:1px solid #2E3A50; "
+            "border-radius:10px; padding:6px; font-size:16px; font-weight:bold; } "
+            "QPushButton:pressed { background:#00AEEF; color:#000000; }");
+        connect(bMenu, &QPushButton::clicked, this, [this]() {
+            stopMusic(false);
+            QProcess::startDetached("/usr/local/bin/lumia-game-play", {"--menu"});
+            if (m_lblGameLog) m_lblGameLog->setText("正在启动 RetroArch Ozone 高级菜单...");
+        });
+        actRow->addWidget(bPlay, 1);
+        actRow->addWidget(bMenu);
+        vb->addLayout(actRow);
+
+        m_lblGameLog = new QLabel("就绪：支持直拷 .jar / .gba / .nes / .gbc / .sfc / .chd 到 /srv/media/games/ 子目录。");
+        m_lblGameLog->setStyleSheet("font-size: 16px; color: #FF9AD0;");
+        m_lblGameLog->setWordWrap(true);
+        vb->addWidget(m_lblGameLog);
+
+        auto *guide = new QLabel(
+            "触控手柄说明（纯黑 AMOLED 防烧屏 · 画面零遮挡）：\n"
+            "• 底部红键 EXIT：立即退出游戏回到桌面  |  MENU：唤出 RetroArch 菜单  |  SAVE/LOAD：即时存档读档\n"
+            "• 诺基亚 J2ME (.jar)：自动切换经典 T9 九宫格 (1-9, *, 0, #, 左右软键, 方向键与 OK)");
+        guide->setStyleSheet("font-size: 15px; color: #8FA0B8; background:#0A0D13; padding:11px 13px; border-radius:8px; border:1px solid #1E2534; line-height:140%;");
+        guide->setWordWrap(true);
+        vb->addWidget(guide);
+
+        return page;
+    }
+
     QWidget *buildDockBar() {
         auto *bar = new QWidget();
         bar->setFixedHeight(84);
@@ -3149,6 +3414,12 @@ private:
     QLabel *m_lblVideoRoute = nullptr;
     QListWidget *m_videoList = nullptr;
     QLabel *m_lblVideoLog = nullptr;
+
+    // Stage 3C Retro Gaming Hub state & widgets
+    bool m_gameLandscape = false;
+    QLabel *m_lblGameBanner = nullptr;
+    QListWidget *m_gameList = nullptr;
+    QLabel *m_lblGameLog = nullptr;
 
     QTimer *m_timer = nullptr;
 };

@@ -7,6 +7,7 @@
 /cache/
 /linux-kernel/
 /tools/acpica/
+/kemil/
 
 # === Proprietary device firmware, DPP dumps & rootfs images ===
 /linux-port/firmware/
@@ -54,6 +55,7 @@
 # === Compiled host/target binaries ===
 /linux-port/apps/lumia-shell/lumia-shell
 /linux-port/apps/lumia-shell/lumia-hid-send
+/linux-port/apps/lumia-bounce/lumia-bounce
 /linux-port/initramfs/src/lumia_nokia_splash
 /tools/lumia_speaker_probe
 

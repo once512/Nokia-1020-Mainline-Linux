@@ -13,14 +13,24 @@ fi
 
 if [ -e /sys/class/bluetooth/hci0 ]; then
     if ! pidof bluetoothd >/dev/null 2>&1; then
-        nohup /usr/lib/bluetooth/bluetoothd --experimental >/run/bluetoothd.log 2>&1 </dev/null &
-        sleep 1.0
+        for btd in /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd; do
+            if [ -x "$btd" ]; then
+                nohup "$btd" --experimental >/run/bluetoothd.log 2>&1 </dev/null &
+                sleep 1.0
+                break
+            fi
+        done
     fi
 
-    if ! pidof bluealsa >/dev/null 2>&1; then
-        # Note: -c sbc --loglevel=info is verified stable on Alpine v3.24 armv7 bluez-alsa 4.3.1
-        nohup /usr/bin/bluealsa -p a2dp-source -c sbc --loglevel=info >/run/bluealsa.log 2>&1 </dev/null &
-        sleep 0.6
+    if ! pidof bluealsad >/dev/null 2>&1 && ! pidof bluealsa >/dev/null 2>&1; then
+        # Debian Trixie bluez-alsa-utils ships /usr/bin/bluealsad; Alpine ships /usr/bin/bluealsa
+        if [ -x /usr/bin/bluealsad ]; then
+            nohup /usr/bin/bluealsad -p a2dp-source -c sbc --loglevel=info >/run/bluealsa.log 2>&1 </dev/null &
+            sleep 0.6
+        elif [ -x /usr/bin/bluealsa ]; then
+            nohup /usr/bin/bluealsa -p a2dp-source -c sbc --loglevel=info >/run/bluealsa.log 2>&1 </dev/null &
+            sleep 0.6
+        fi
     fi
 
     btmgmt -i hci0 power on >/dev/null 2>&1 || true

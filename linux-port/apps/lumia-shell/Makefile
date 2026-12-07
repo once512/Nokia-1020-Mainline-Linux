@@ -1,7 +1,8 @@
-CXX := g++
-MOC := $(shell which moc-qt6 2>/dev/null || which /usr/lib/qt6/libexec/moc 2>/dev/null || which moc)
-PKG_CFLAGS := $(shell pkg-config --cflags Qt6Widgets)
-PKG_LIBS   := $(shell pkg-config --libs Qt6Widgets)
+CXX ?= g++
+PKG_CONFIG ?= pkg-config
+MOC ?= $(shell which moc-qt6 2>/dev/null || which /usr/lib/qt6/libexec/moc 2>/dev/null || which moc)
+PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags Qt6Widgets)
+PKG_LIBS   := $(shell $(PKG_CONFIG) --libs Qt6Widgets)
 
 all: lumia-shell
 

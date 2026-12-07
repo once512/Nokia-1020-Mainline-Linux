@@ -120,15 +120,17 @@ opt lease 86400
 lease_file /tmp/udhcpd.leases
 EOF
     touch /tmp/udhcpd.leases
-    udhcpd /tmp/udhcpd.conf &
+    BB=/usr/local/libexec/lumia/busybox
+    [ -x "$BB" ] || BB=/bin/busybox
+    /bin/busybox udhcpd /tmp/udhcpd.conf 2>/dev/null &
 
-    # Start TCP shell listener on 172.16.42.1:2323 via busybox nc (and telnetd if built-in)
-    if busybox --list | grep -qx telnetd; then
-        telnetd -l /bin/sh -b 172.16.42.1:23 &
+    # Start TCP shell listener on 172.16.42.1:2323 via static lumia-busybox nc (and telnetd if built-in)
+    if "$BB" --list | grep -qx telnetd; then
+        "$BB" telnetd -l /bin/sh -b 172.16.42.1:23 &
     fi
     (
         while true; do
-            nc -l -s 172.16.42.1 -p 2323 -e /bin/sh 2>/dev/null
+            "$BB" nc -l -s 172.16.42.1 -p 2323 -e /bin/sh 2>/dev/null
             sleep 0.2
         done
     ) &
@@ -138,7 +140,7 @@ EOF
     (
         while true; do
             if [ -c /dev/ttyGS0 ]; then
-                setsid /bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                "$BB" setsid /bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
             fi
             sleep 0.5
         done

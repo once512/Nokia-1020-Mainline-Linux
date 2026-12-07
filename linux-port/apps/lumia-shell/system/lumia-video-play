@@ -30,7 +30,7 @@ if [ -z "${WAYLAND_DISPLAY:-}" ]; then
 fi
 
 # Prefer Adreno 225 GLES2 hardware shader scaling/rotation (zero dropped frames, full AMOLED fill!)
-if [ -c /dev/dri/renderD128 ] && [ -e /usr/lib/dri/msm_dri.so ] && [ "$(cat /run/lumia-gpu-mode 2>/dev/null)" != "pixman" ]; then
+if [ -c /dev/dri/renderD128 ] && { [ -e /usr/lib/arm-linux-gnueabihf/dri/msm_dri.so ] || [ -e /usr/lib/dri/msm_dri.so ]; } && [ "$(cat /run/lumia-gpu-mode 2>/dev/null)" != "pixman" ]; then
     ROT=90
     [ "$ORIENT" = "portrait" ] && ROT=0
     exec /usr/bin/mpv \

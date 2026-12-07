@@ -6,7 +6,7 @@ CMD="${1:-get}"
 ARG2="${2:-}"
 
 bt_connected() {
-    pidof bluetoothd >/dev/null 2>&1 && pidof bluealsa >/dev/null 2>&1 || return 1
+    pidof bluetoothd >/dev/null 2>&1 && { pidof bluealsad >/dev/null 2>&1 || pidof bluealsa >/dev/null 2>&1; } || return 1
     bluetoothctl devices Connected 2>/dev/null | grep -q "^Device "
 }
 
