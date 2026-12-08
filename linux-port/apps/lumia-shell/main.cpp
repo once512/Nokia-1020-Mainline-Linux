@@ -3177,19 +3177,37 @@ private:
         m_lblGameBanner->setWordWrap(true);
         vb->addWidget(m_lblGameBanner);
 
-        // Hero Native C++/Qt6 Game: Nokia Bounce Classic HD
-        auto *bBounce = new QPushButton("●  诺基亚 Bounce 小红球 · 原生 C++/Qt6 60fps 重制 (10 关)");
-        bBounce->setMinimumHeight(66);
+        // Hero Native C++/Qt6 Games Row: Bounce Tales HD (2008) + Classic Bounce HD (2001)
+        auto *heroRow = new QHBoxLayout();
+        heroRow->setSpacing(10);
+
+        auto *bTales = new QPushButton("★ 弹球传说 HD (Bounce Tales)\n原生 C++/GLES2 · 15关4×高清剧情");
+        bTales->setMinimumHeight(82);
+        bTales->setStyleSheet(
+            "QPushButton { background:#2A1505; color:#FFF0D6; border:2px solid #FF9800; "
+            "border-radius:10px; padding:8px 8px; font-size:18px; font-weight:bold; } "
+            "QPushButton:pressed { background:#FF9800; color:#000000; }");
+        connect(bTales, &QPushButton::clicked, this, [this]() {
+            stopMusic(false);
+            QProcess::startDetached("/usr/local/bin/lumia-bouncetales", {});
+            if (m_lblGameLog) m_lblGameLog->setText("正在启动原生 C++/GLES2《弹球传说 HD (Bounce Tales)》（4×超分+宽屏60fps）...");
+        });
+
+        auto *bBounce = new QPushButton("● 经典弹球 HD (Bounce)\n原生 C++/GLES2 · 经典10关60fps");
+        bBounce->setMinimumHeight(82);
         bBounce->setStyleSheet(
             "QPushButton { background:#2A0810; color:#FFE8EC; border:2px solid #FF3B5C; "
-            "border-radius:10px; padding:10px 12px; font-size:20px; font-weight:bold; } "
+            "border-radius:10px; padding:8px 8px; font-size:18px; font-weight:bold; } "
             "QPushButton:pressed { background:#FF3B5C; color:#000000; }");
         connect(bBounce, &QPushButton::clicked, this, [this]() {
             stopMusic(false);
             QProcess::startDetached("/usr/local/bin/lumia-bounce", {});
             if (m_lblGameLog) m_lblGameLog->setText("正在启动原生 C++/Qt6《诺基亚 Bounce 经典小红球》（横屏 60fps）...");
         });
-        vb->addWidget(bBounce);
+
+        heroRow->addWidget(bTales, 1);
+        heroRow->addWidget(bBounce, 1);
+        vb->addLayout(heroRow);
 
         // Instant Play Built-in Row
         auto *quickRow = new QHBoxLayout();

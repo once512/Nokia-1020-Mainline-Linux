@@ -190,20 +190,22 @@ protected:
     }
 
     void mousePressEvent(QMouseEvent *ev) override {
+        if (ev->source() != Qt::MouseEventNotSynthesized) return;
         m_mouseDown = true;
         QPointF lp = toLogical(ev->position());
         if (handleUiTap(lp)) return;
-        updateControlsFromPoints({lp});
+        updateControlsFromFingers({{0, lp}});
     }
 
     void mouseMoveEvent(QMouseEvent *ev) override {
-        if (!m_mouseDown) return;
-        updateControlsFromPoints({toLogical(ev->position())});
+        if (!m_mouseDown || ev->source() != Qt::MouseEventNotSynthesized) return;
+        updateControlsFromFingers({{0, toLogical(ev->position())}});
     }
 
-    void mouseReleaseEvent(QMouseEvent *) override {
+    void mouseReleaseEvent(QMouseEvent *ev) override {
+        if (ev->source() != Qt::MouseEventNotSynthesized) return;
         m_mouseDown = false;
-        m_touchLeft = m_touchRight = m_touchJump = false;
+        clearTouchControls();
     }
 
     void keyPressEvent(QKeyEvent *ev) override {
@@ -316,9 +318,11 @@ private:
     QRectF btnResetRect()  const { return QRectF(1116, 12, 74, 46); }
     QRectF btnExitRect()   const { return QRectF(1198, 12, 70, 46); }
 
-    QRectF padLeftRect()   const { return QRectF(24,  634, 152, 120); }
-    QRectF padRightRect()  const { return QRectF(192, 634, 152, 120); }
-    QRectF padJumpRect()   const { return QRectF(1096, 606, 156, 148); }
+    struct FingerPt { int id; QPointF pos; };
+
+    static constexpr float kJoyBaseR      = 82.0f;
+    static constexpr float kJoyFollowDist = 96.0f;
+    static constexpr float kJoyDeadzone   = 14.0f;
 
     QPointF toLogical(const QPointF &phys) const {
         const float w = std::max(1.0f, static_cast<float>(width()));
@@ -328,21 +332,27 @@ private:
         return QPointF(lx, ly);
     }
 
+    void clearTouchControls() {
+        m_touchLeft = m_touchRight = m_touchJump = false;
+        m_joyActive = false;
+        m_joyFingerId = -1;
+    }
+
     void handleTouch(QTouchEvent *ev) {
-        std::vector<QPointF> activePts;
+        std::vector<FingerPt> activePts;
         for (const QEventPoint &pt : ev->points()) {
             QPointF lp = toLogical(pt.position());
             if (pt.state() == QEventPoint::Pressed) {
                 if (handleUiTap(lp)) {
-                    m_touchLeft = m_touchRight = m_touchJump = false;
+                    clearTouchControls();
                     return;
                 }
             }
             if (pt.state() != QEventPoint::Released) {
-                activePts.push_back(lp);
+                activePts.push_back({pt.id(), lp});
             }
         }
-        updateControlsFromPoints(activePts);
+        updateControlsFromFingers(activePts);
     }
 
     bool handleUiTap(const QPointF &lp) {
@@ -441,24 +451,67 @@ private:
         return false;
     }
 
-    void updateControlsFromPoints(const std::vector<QPointF> &pts) {
+    void updateControlsFromFingers(const std::vector<FingerPt> &pts) {
         if (m_overlay != OverlayMode::None) {
-            m_touchLeft = m_touchRight = m_touchJump = false;
+            clearTouchControls();
             return;
         }
         bool left = false, right = false, jump = false;
-        // Generous thumb-friendly zones matching padLeft/Right/Jump
-        QRectF leftZone(0, 520, 184, 248);
-        QRectF rightZone(184, 520, 200, 248);
-        QRectF jumpZone(990, 500, 290, 268);
+        QPointF jumpPos;
 
-        for (const QPointF &p : pts) {
-            if (leftZone.contains(p)) left = true;
-            else if (rightZone.contains(p)) right = true;
-            if (jumpZone.contains(p)) jump = true;
+        // Release floating joystick if its tracking finger lifted
+        if (m_joyActive) {
+            bool stillDown = false;
+            for (const auto &f : pts) {
+                if (f.id == m_joyFingerId) { stillDown = true; break; }
+            }
+            if (!stillDown) {
+                m_joyActive = false;
+                m_joyFingerId = -1;
+            }
+        }
+
+        for (const auto &f : pts) {
+            // Skip top HUD bar when starting a new gesture
+            if ((!m_joyActive || f.id != m_joyFingerId) && f.pos.y() < 68.0f) {
+                continue;
+            }
+            if (m_joyActive && f.id == m_joyFingerId) {
+                m_joyCur = f.pos;
+                float dx = static_cast<float>(m_joyCur.x() - m_joyOrigin.x());
+                float dy = static_cast<float>(m_joyCur.y() - m_joyOrigin.y());
+                float dist = std::hypot(dx, dy);
+                if (dist > kJoyFollowDist) {
+                    float pull = (dist - kJoyFollowDist) / dist;
+                    float nx = clampf(static_cast<float>(m_joyOrigin.x()) + dx * pull, kJoyBaseR + 8.0f, kLW * 0.48f);
+                    float ny = clampf(static_cast<float>(m_joyOrigin.y()) + dy * pull, 96.0f, kLH - kJoyBaseR - 8.0f);
+                    m_joyOrigin = QPointF(nx, ny);
+                    dx = static_cast<float>(m_joyCur.x() - m_joyOrigin.x());
+                }
+                if (dx < -kJoyDeadzone) left = true;
+                else if (dx > kJoyDeadzone) right = true;
+                continue;
+            }
+            // Left half: spawn hidden floating dynamic joystick right under thumb
+            if (f.pos.x() < kLW * 0.50f && !m_joyActive) {
+                m_joyActive = true;
+                m_joyFingerId = f.id;
+                float ox = clampf(static_cast<float>(f.pos.x()), kJoyBaseR + 8.0f, kLW * 0.46f);
+                float oy = clampf(static_cast<float>(f.pos.y()), 96.0f, kLH - kJoyBaseR - 8.0f);
+                m_joyOrigin = QPointF(ox, oy);
+                m_joyCur = f.pos;
+                continue;
+            }
+            // Right half: tap/hold anywhere to jump
+            if (f.pos.x() >= kLW * 0.50f) {
+                jump = true;
+                jumpPos = f.pos;
+            }
         }
         if (jump && !m_touchJump) {
             m_jumpBuffer = 0.13f;
+            m_jumpRipplePos = jumpPos;
+            m_jumpRippleTimer = 0.18f;
         }
         m_touchLeft = left;
         m_touchRight = right;
@@ -641,6 +694,9 @@ private:
         m_elapsed.restart();
         float dt = clampf(static_cast<float>(ns) * 1e-9f, 0.001f, 0.045f);
         m_time += dt;
+        if (m_jumpRippleTimer > 0.0f) {
+            m_jumpRippleTimer = std::max(0.0f, m_jumpRippleTimer - dt);
+        }
 
         if (m_overlay == OverlayMode::None) {
             if (m_hintTimer > 0.0f) m_hintTimer = std::max(0.0f, m_hintTimer - dt);
@@ -1079,22 +1135,27 @@ private:
         m_camY += (targetY - m_camY) * alpha;
     }
 
-    QImage bakePadSprite(int w, int h, bool pressed, const QColor &accent, bool isCircle, const QString &glyph) {
-        QImage img(w + 8, h + 8, QImage::Format_ARGB32_Premultiplied);
+    QImage bakeJoystickKnob(bool active) {
+        QImage img(72, 72, QImage::Format_ARGB32_Premultiplied);
         img.fill(Qt::transparent);
         QPainter p(&img);
         p.setRenderHint(QPainter::Antialiasing, true);
-        QRectF r(4, 4, w, h);
-        QColor bg = pressed ? QColor(accent.red(), accent.green(), accent.blue(), 155)
-                            : QColor(8, 12, 20, m_classicTheme ? 128 : 108);
-        QColor bd = pressed ? QColor("#FFFFFF") : QColor(accent.red(), accent.green(), accent.blue(), 220);
-        p.setBrush(bg);
-        p.setPen(QPen(bd, pressed ? 3.5f : 2.5f));
-        if (isCircle) p.drawEllipse(r);
-        else p.drawRoundedRect(r, 24, 24);
-        p.setPen(pressed ? Qt::black : QColor(255, 255, 255, 235));
-        p.setFont(QFont("Sans", 38, QFont::Bold));
-        p.drawText(r, Qt::AlignCenter, glyph);
+        p.translate(36, 36);
+        p.setBrush(active ? QColor(0, 216, 255, 175) : QColor(235, 248, 255, 115));
+        p.setPen(QPen(QColor(255, 255, 255, 235), 2.8f));
+        p.drawEllipse(QPointF(0, 0), 26.0f, 26.0f);
+        return img;
+    }
+
+    QImage bakeJumpRipple() {
+        QImage img(128, 128, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.translate(64, 64);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(255, 110, 130, 210), 4.0f));
+        p.drawEllipse(QPointF(0, 0), 54.0f, 54.0f);
         return img;
     }
 
@@ -1235,12 +1296,9 @@ private:
             p.drawPolygon(d);
         });
 
-        m_padLeftUp    = bakePadSprite(152, 120, false, QColor("#00C8FF"), false, "◀");
-        m_padLeftDn    = bakePadSprite(152, 120, true,  QColor("#00C8FF"), false, "◀");
-        m_padRightUp   = bakePadSprite(152, 120, false, QColor("#00C8FF"), false, "▶");
-        m_padRightDn   = bakePadSprite(152, 120, true,  QColor("#00C8FF"), false, "▶");
-        m_padJumpUp    = bakePadSprite(156, 148, false, QColor("#FF3B5C"), true,  "▲");
-        m_padJumpDn    = bakePadSprite(156, 148, true,  QColor("#FF3B5C"), true,  "▲");
+        m_joyKnobIdleImg = bakeJoystickKnob(false);
+        m_joyKnobActImg  = bakeJoystickKnob(true);
+        m_jumpRippleImg  = bakeJumpRipple();
 
         // 3. Pre-bake static level layer into <=1024px wide strips (bricks, slopes, spikes)
         int lw = std::max(1, m_cols * static_cast<int>(kTile));
@@ -1620,12 +1678,24 @@ private:
     }
 
     void drawTouchControls(QPainter &p) {
-        const bool lDn = m_touchLeft  || m_keyLeft;
-        const bool rDn = m_touchRight || m_keyRight;
-        const bool jDn = m_touchJump  || m_keyJump;
-        p.drawImage(QPointF(padLeftRect().x()  - 4, padLeftRect().y()  - 4), lDn ? m_padLeftDn  : m_padLeftUp);
-        p.drawImage(QPointF(padRightRect().x() - 4, padRightRect().y() - 4), rDn ? m_padRightDn : m_padRightUp);
-        p.drawImage(QPointF(padJumpRect().x()  - 4, padJumpRect().y()  - 4), jDn ? m_padJumpDn  : m_padJumpUp);
+        if (m_overlay != OverlayMode::None) return;
+
+        // 1. Minimal floating thumb dot on left half — ONLY visible under user's finger (no outer disc!)
+        if (m_joyActive) {
+            const QImage &knob = (m_touchLeft || m_touchRight) ? m_joyKnobActImg : m_joyKnobIdleImg;
+            p.drawImage(QPointF(m_joyCur.x() - knob.width() * 0.5f,
+                                m_joyCur.y() - knob.height() * 0.5f), knob);
+        }
+
+        // 2. Subtle expanding ripple where user tapped right half to jump
+        if (m_jumpRippleTimer > 0.0f) {
+            float u = 1.0f - (m_jumpRippleTimer / 0.18f);
+            float sz = 52.0f + u * 72.0f;
+            p.save();
+            p.setOpacity(clampf(1.0f - u, 0.0f, 1.0f) * 0.78f);
+            p.drawImage(QRectF(m_jumpRipplePos.x() - sz * 0.5f, m_jumpRipplePos.y() - sz * 0.5f, sz, sz), m_jumpRippleImg);
+            p.restore();
+        }
     }
 
     void drawHintBanner(QPainter &p) {
@@ -1795,7 +1865,7 @@ private:
     QImage m_ringVBack, m_ringVFront, m_ringHBack, m_ringHFront;
     QImage m_ballSmallImg, m_ballBigImg, m_patrolImg;
     QImage m_rubberImg, m_pumpInImg, m_pumpOutImg, m_cpOffImg, m_cpOnImg;
-    QImage m_padLeftUp, m_padLeftDn, m_padRightUp, m_padRightDn, m_padJumpUp, m_padJumpDn;
+    QImage m_joyKnobIdleImg, m_joyKnobActImg, m_jumpRippleImg;
     std::vector<int> m_bestScores;
     std::vector<bool> m_cleared;
     OverlayMode m_overlay = OverlayMode::None;
@@ -1804,6 +1874,11 @@ private:
     bool m_touchLeft = false, m_touchRight = false, m_touchJump = false;
     bool m_keyLeft = false, m_keyRight = false, m_keyJump = false;
     bool m_mouseDown = false;
+    bool m_joyActive = false;
+    int m_joyFingerId = -1;
+    QPointF m_joyOrigin, m_joyCur;
+    QPointF m_jumpRipplePos;
+    float m_jumpRippleTimer = 0.0f;
 };
 
 int main(int argc, char **argv) {

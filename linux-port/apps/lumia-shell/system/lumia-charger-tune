@@ -1,0 +1,40 @@
+#!/bin/sh
+# Safely raise Nokia Lumia 1020 PM8921 USB charging current limit (500mA -> 850mA)
+# with automatic VBUS sag protection (<4.50V auto-fallback to 700mA / 500mA).
+# Triggered by /etc/udev/rules.d/99-lumia-charger.rules on USB replug/host reboot
+# and at boot by lumia-desktop-start.
+set -u
+
+USB_DIR="/sys/class/power_supply/pm8921-usb"
+BAT_DIR="/sys/class/power_supply/pm8921-battery"
+LOCK_DIR="/run/lumia-charger-tune.lock"
+
+[ -w "$USB_DIR/input_current_limit" ] || exit 0
+[ "$(cat "$USB_DIR/online" 2>/dev/null)" = "1" ] || exit 0
+
+# Prevent overlapping udev bursts (re-entrant safe)
+mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
+# Wait briefly for host USB enumeration / PM8921 driver default reset to settle
+sleep 1.2
+[ "$(cat "$USB_DIR/online" 2>/dev/null)" = "1" ] || exit 0
+
+try_limit() {
+    lim="$1"
+    echo "$lim" > "$USB_DIR/input_current_limit" 2>/dev/null || return 1
+    [ -w "$BAT_DIR/constant_charge_current_max" ] && \
+        echo "$lim" > "$BAT_DIR/constant_charge_current_max" 2>/dev/null || true
+    sleep 1.5
+    [ "$(cat "$USB_DIR/online" 2>/dev/null)" = "1" ] || return 1
+    vbus="$(cat "$USB_DIR/voltage_now" 2>/dev/null || echo 0)"
+    [ "$vbus" -ge 4500000 ] 2>/dev/null
+}
+
+if ! try_limit 850000; then
+    if ! try_limit 700000; then
+        echo 500000 > "$USB_DIR/input_current_limit" 2>/dev/null || true
+        [ -w "$BAT_DIR/constant_charge_current_max" ] && \
+            echo 525000 > "$BAT_DIR/constant_charge_current_max" 2>/dev/null || true
+    fi
+fi

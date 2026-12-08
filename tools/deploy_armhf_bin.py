@@ -28,6 +28,7 @@ SYS_DIR = os.path.join(REPO_ROOT, "linux-port", "apps", "lumia-shell", "system")
 TARGETS = {
     "lumia-shell": (os.path.join(BIN_DIR, "lumia-shell"), "/usr/local/bin/lumia-shell", "0755"),
     "lumia-bounce": (os.path.join(BIN_DIR, "lumia-bounce"), "/usr/local/bin/lumia-bounce", "0755"),
+    "lumia-bouncetales": (os.path.join(BIN_DIR, "lumia-bouncetales"), "/usr/local/bin/lumia-bouncetales", "0755"),
     "lumia-hid-send": (os.path.join(BIN_DIR, "lumia-hid-send"), "/usr/local/bin/lumia-hid-send", "0755"),
     "lumia-nokia-splash": (os.path.join(BIN_DIR, "lumia-nokia-splash"), "/usr/local/bin/lumia-nokia-splash", "0755"),
     "freej2me": (os.path.join(BIN_DIR, "freej2me_plus_libretro.so"), "/usr/lib/libretro/freej2me_plus_libretro.so", "0755"),

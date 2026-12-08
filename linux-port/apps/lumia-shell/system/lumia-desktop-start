@@ -40,15 +40,26 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 
 # 4. Runtime dirs & Adreno 225 GLES2 hardware-accelerated Wayland environment
+unset WAYLAND_DISPLAY DISPLAY SWAYSOCK I3SOCK
 export XDG_RUNTIME_DIR=/run/lumia-xdg
 export XDG_CONFIG_HOME=/etc/lumia
 export SEATD_SOCK=/run/seatd.sock
 export LIBSEAT_BACKEND=seatd
 export WLR_NO_HARDWARE_CURSORS=1
 export QT_QPA_PLATFORM=wayland
+export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
 export LANG=C.UTF-8
 mkdir -p "$XDG_RUNTIME_DIR" /etc/lumia/foot
 chmod 0700 "$XDG_RUNTIME_DIR"
+
+# Keep Adreno 225 (4300000.gpu) out of aggressive 66ms runtime autosuspend
+# (avoids msm clk_disable_unprepare WARN_ON: gfx3d_axi_clk status stuck at 'on')
+if [ -w /sys/devices/platform/soc/4300000.gpu/power/control ]; then
+    echo on > /sys/devices/platform/soc/4300000.gpu/power/control 2>/dev/null || true
+fi
+
+# Safely boost PM8921 USB charging current limit at boot (with 4.5V sag guard)
+[ -x /usr/local/bin/lumia-charger-tune ] && /usr/local/bin/lumia-charger-tune >/dev/null 2>&1 &
 
 # Restore comfortable AMOLED brightness before showing desktop
 BL="$(ls -d /sys/class/backlight/*/brightness 2>/dev/null | head -n1)"
@@ -56,7 +67,7 @@ rm -f /run/lumia-screen-off
 [ -n "$BL" ] && echo 140 > "$BL" 2>/dev/null || true
 
 # 5. Launch Sway with Adreno 225 GLES2 GPU acceleration (auto-fallback to pixman 2D)
-if [ -c /dev/dri/renderD128 ] && { [ -e /usr/lib/arm-linux-gnueabihf/dri/msm_dri.so ] || [ -e /usr/lib/dri/msm_dri.so ]; }; then
+if [ -c /dev/dri/renderD128 ] && { [ -e /usr/local/mesa-lumia/lib/gbm/dri_gbm.so ] || [ -e /usr/lib/arm-linux-gnueabihf/dri/msm_dri.so ] || [ -e /usr/lib/dri/msm_dri.so ]; }; then
     WLR_RENDERER=gles2 WLR_DRM_NO_MODIFIERS=1 \
         nohup /usr/bin/sway -c /etc/lumia/sway.conf </dev/null >/run/lumia-sway.log 2>&1 &
     SPID=$!
