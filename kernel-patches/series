@@ -17,3 +17,4 @@
 0017-slimbus-qcom-fix-rx-race-laddr-rebind-and-adsp-satellite.patch
 0018-asoc-qdsp6-remoteproc-add-msm8960-adsp-and-legacy-qdsp6-audio.patch
 0019-arm-dts-qcom-add-nokia-lumia-1020-eos-board.patch
+0020-arm-qcom-enable-lumia-eos-power-management.patch

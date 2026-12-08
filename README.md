@@ -50,7 +50,7 @@ All entries below have been verified directly on physical **Nokia Lumia 1020 (`R
 
 ## Mainline Linux 6.12 Upstream Patch Series
 
-During this port we uncovered and fixed **multiple longstanding upstream Linux kernel bugs** on real MSM8960 / PM8921 / Adreno 225 / SLIMbus / WCN3660 silicon. All kernel changes are cleanly split into **19 atomic subsystem patches** under [`kernel-patches/`](./kernel-patches/) (verified byte-for-byte against vanilla `v6.12` with `./kernel-patches/apply.sh`).
+During this port we uncovered and fixed **multiple longstanding upstream Linux kernel bugs** on real MSM8960 / PM8921 / Adreno 225 / SLIMbus / WCN3660 silicon. All kernel changes are cleanly split into **20 subsystem patches** under [`kernel-patches/`](./kernel-patches/) (verified byte-for-byte against vanilla `v6.12` with `./kernel-patches/apply.sh`).
 
 ### Highlights — Tier 1 Upstream-Ready Bugfixes (`scripts/checkpatch.pl`: 0 errors, 0 warnings)
 - **[`0002`](./kernel-patches/0002-clk-qcom-rcg-fix-bypass2-prediv-and-esc-rounding.patch) (`clk: qcom`)**: Clear stale bootloader pre-divider in `clk_rcg_bypass2_set_rate()` and switch `clk_rcg_esc_*` to `DIV_ROUND_UP()`.
@@ -61,7 +61,7 @@ During this port we uncovered and fixed **multiple longstanding upstream Linux k
 - **[`0013`](./kernel-patches/0013-drm-msm-a2xx-add-adreno-225-gpummu-pm-guard-and-mdp4-vram.patch) (`drm/msm/a2xx`)**: Add **Adreno 225 (`0x02020506`)** catalog + `MODULE_FIRMWARE()`, guard `a2xx_gpummu` TLB invalidation with `pm_runtime_get_if_in_use()`, and preserve VRAM carveout when MDP4 has no IOMMU.
 - **[`0016`](./kernel-patches/0016-wifi-wcn36xx-use-v0-sta-bss-for-wcn3660-fw-0-1-1-0.patch) (`wifi: wcn36xx`)**: Select v0 HAL STA/BSS structs for `RF_IRIS_WCN3660` firmware `0.1.1.0`.
 
-See [`kernel-patches/README.md`](./kernel-patches/README.md) for the complete 19-patch catalog, `--skip-compat` usage for Mesa `>= 26.2`, and upstream LKML submission notes.
+See [`kernel-patches/README.md`](./kernel-patches/README.md) for the patch catalog, `--skip-compat` usage for Mesa `>= 26.2`, and upstream LKML submission notes.
 
 ---
 
@@ -84,7 +84,7 @@ Built specifically for the Nokia Lumia 1020's pure-black 4.5" AMOLED panel (`Swa
 
 ```text
 .
-├── kernel-patches/              # 19 atomic Mainline Linux 6.12 patches + series + apply.sh + upstream guide
+├── kernel-patches/              # 20 Mainline Linux 6.12 patches + series + apply.sh + upstream guide
 ├── linux-port/
 │   ├── apps/lumia-shell/        # Qt6 pure-black AMOLED shell, 10-pt USB HID trackpad & Sway/BT/USB scripts
 │   ├── bootloader/              # Custom ARM32 PE32 UEFI Linux loader (lumia_boot.c, arm_deinit.S, fdt_patch.c)

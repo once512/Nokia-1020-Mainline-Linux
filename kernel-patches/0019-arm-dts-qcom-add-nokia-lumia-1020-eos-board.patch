@@ -42,10 +42,10 @@ index ebc43c5c6..46ede9bbd 100644
  			#clock-cells = <1>;
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm8960-nokia-eos.dts b/arch/arm/boot/dts/qcom/qcom-msm8960-nokia-eos.dts
 new file mode 100644
-index 0000000..2f020b4
+index 0000000..74bcf4f02
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm8960-nokia-eos.dts
-@@ -0,0 +1,1516 @@
+@@ -0,0 +1,1637 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Device Tree for Nokia Lumia 1020 (RM-875, codename "eos", HW rev 4402)
@@ -218,7 +218,8 @@ index 0000000..2f020b4
 +		#size-cells = <1>;
 +		ranges;
 +
-+		bootargs = "console=tty0 fbcon=font:TER16x32 consoleblank=0 cma=160M clk_ignore_unused pd_ignore_unused loglevel=8 ignore_loglevel panic=30";
++		/* Keep SPC available for opt-in until early USB boot is reliable. */
++		bootargs = "console=tty0 fbcon=font:TER16x32 consoleblank=0 cma=160M clk_ignore_unused pd_ignore_unused loglevel=8 ignore_loglevel panic=30 cpuidle_qcom_spm.start_disabled=1";
 +		stdout-path = "serial0:115200n8";
 +
 +		/* Patched in-place by lumia_boot.efi */
@@ -485,6 +486,124 @@ index 0000000..2f020b4
 +/*
 + * Additional MSM8960 GSBI controllers present on RM-875 (not yet in upstream qcom-msm8960.dtsi)
 + */
++
++/ {
++	/* Qualcomm's conservative (slow silicon) MSM8960 voltage table. */
++	cpu_opp_table: opp-table-cpu {
++		compatible = "operating-points-v2";
++
++		opp-384000000 {
++			opp-hz = /bits/ 64 <384000000>;
++			opp-microvolt = <950000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-486000000 {
++			opp-hz = /bits/ 64 <486000000>;
++			opp-microvolt = <975000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-594000000 {
++			opp-hz = /bits/ 64 <594000000>;
++			opp-microvolt = <1000000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-702000000 {
++			opp-hz = /bits/ 64 <702000000>;
++			opp-microvolt = <1025000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-810000000 {
++			opp-hz = /bits/ 64 <810000000>;
++			opp-microvolt = <1075000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-918000000 {
++			opp-hz = /bits/ 64 <918000000>;
++			opp-microvolt = <1100000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-1026000000 {
++			opp-hz = /bits/ 64 <1026000000>;
++			opp-microvolt = <1125000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-1134000000 {
++			opp-hz = /bits/ 64 <1134000000>;
++			opp-microvolt = <1175000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-1242000000 {
++			opp-hz = /bits/ 64 <1242000000>;
++			opp-microvolt = <1200000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-1350000000 {
++			opp-hz = /bits/ 64 <1350000000>;
++			opp-microvolt = <1225000>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-1458000000 {
++			opp-hz = /bits/ 64 <1458000000>;
++			opp-microvolt = <1237500>;
++			clock-latency-ns = <300000>;
++		};
++
++		opp-1512000000 {
++			opp-hz = /bits/ 64 <1512000000>;
++			opp-microvolt = <1250000>;
++			clock-latency-ns = <300000>;
++		};
++	};
++
++	kraitcc: clock-controller-krait {
++		compatible = "qcom,msm8960-krait-cc";
++		#clock-cells = <1>;
++		clocks = <&gcc PLL9>, <&gcc PLL10>, <&gcc PLL12>,
++			 <&acc0>, <&acc1>, <&l2cc>;
++		clock-names = "hfpll0", "hfpll1", "hfpll_l2",
++			      "acpu0_aux", "acpu1_aux", "acpu_l2_aux";
++		assigned-clocks = <&acc0>, <&acc1>, <&l2cc>;
++		assigned-clock-parents = <&gcc PLL8_VOTE>, <&gcc PLL8_VOTE>,
++					 <&gcc PLL8_VOTE>;
++	};
++};
++
++&{/cpus} {
++	idle-states {
++		cpu_spc: cpu-spc {
++			compatible = "qcom,idle-state-spc", "arm,idle-state";
++			local-timer-stop;
++			entry-latency-us = <400>;
++			exit-latency-us = <900>;
++			min-residency-us = <3000>;
++		};
++	};
++};
++
++&{/cpus/cpu@0} {
++	clocks = <&kraitcc 0>;
++	cpu-supply = <&saw0_vreg>;
++	operating-points-v2 = <&cpu_opp_table>;
++	cpu-idle-states = <&cpu_spc>;
++};
++
++&{/cpus/cpu@1} {
++	clocks = <&kraitcc 1>;
++	cpu-supply = <&saw1_vreg>;
++	operating-points-v2 = <&cpu_opp_table>;
++	cpu-idle-states = <&cpu_spc>;
++};
++
 +&soc {
 +	/* Qualcomm Adreno 225 3D GPU (live silicon CHIP_ID=0x02020506, GMEM=512K) */
 +	gpu: gpu@4300000 {
@@ -493,15 +612,15 @@ index 0000000..2f020b4
 +		reg-names = "kgsl_3d0_reg_memory";
 +		interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>;
 +		interrupt-names = "kgsl_3d0_irq";
-+		clocks = <&mmcc GFX3D_CLK>,
-+			 <&mmcc GFX3D_AHB_CLK>,
-+			 <&mmcc GFX3D_AXI_CLK>,
-+			 <&mmcc GMEM_AXI_CLK>,
++		/* MSM8960 uses GMEM AXI for 3D. Enable the bus before the core. */
++		clocks = <&mmcc GMEM_AXI_CLK>,
++			 <&mmcc MMSS_IMEM_AXI_CLK>,
 +			 <&mmcc MMSS_IMEM_AHB_CLK>,
-+			 <&mmcc MMSS_IMEM_AXI_CLK>;
-+		clock-names = "core", "iface", "mem", "gmem",
-+			      "mem_iface", "imem_axi";
++			 <&mmcc GFX3D_AHB_CLK>,
++			 <&mmcc GFX3D_CLK>;
++		clock-names = "gmem", "imem_axi", "mem_iface", "iface", "core";
 +		operating-points-v2 = <&gpu_opp_table>;
++		#cooling-cells = <2>;
 +
 +		gpu_opp_table: opp-table {
 +			compatible = "operating-points-v2";
@@ -1357,7 +1476,8 @@ index 0000000..2f020b4
 +		pm8921_s3: s3 { /* SoC VDDCX (DSDT SMPS3 = 1.05V..1.15V) */
 +			regulator-always-on;
 +			regulator-boot-on;
-+			regulator-min-microvolt = <1050000>;
++			/* Keep the shared rail at the high CPU OPP floor. */
++			regulator-min-microvolt = <1150000>;
 +			regulator-max-microvolt = <1150000>;
 +			qcom,switch-mode-frequency = <4800000>;
 +			bias-pull-down;
@@ -1490,7 +1610,8 @@ index 0000000..2f020b4
 +		pm8921_l24: l24 { /* SoC VDDMX (DSDT LDO24 = 1.05V..1.15V) */
 +			regulator-always-on;
 +			regulator-boot-on;
-+			regulator-min-microvolt = <1050000>;
++			/* Keep the shared rail at the high CPU OPP floor. */
++			regulator-min-microvolt = <1150000>;
 +			regulator-max-microvolt = <1150000>;
 +			bias-pull-down;
 +		};

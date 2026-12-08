@@ -52,12 +52,6 @@ export LANG=C.UTF-8
 mkdir -p "$XDG_RUNTIME_DIR" /etc/lumia/foot
 chmod 0700 "$XDG_RUNTIME_DIR"
 
-# Keep Adreno 225 (4300000.gpu) out of aggressive 66ms runtime autosuspend
-# (avoids msm clk_disable_unprepare WARN_ON: gfx3d_axi_clk status stuck at 'on')
-if [ -w /sys/devices/platform/soc/4300000.gpu/power/control ]; then
-    echo on > /sys/devices/platform/soc/4300000.gpu/power/control 2>/dev/null || true
-fi
-
 # Safely boost PM8921 USB charging current limit at boot (with 4.5V sag guard)
 [ -x /usr/local/bin/lumia-charger-tune ] && /usr/local/bin/lumia-charger-tune >/dev/null 2>&1 &
 

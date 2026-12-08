@@ -1,0 +1,401 @@
+Subject: [PATCH] ARM: qcom: enable CPU and GPU power management on Lumia 1020
+
+Use MSM8960's Krait HFPLLs and the PM8921 SAW-controlled CPU supplies.
+Use the conservative MSM8960 OPP voltages and standalone core collapse
+with the shared L2 retained. Route the Adreno 225 through the GMEM AXI
+clock used by MSM8960 non-Pro and supply its RBBM busy counter to the
+existing MSM devfreq and runtime PM code.
+
+Hardware reference: Qualcomm MSM8960 acpuclock, SPM and MMCC tables and
+KGSL's A2xx RBBM busy counter implementation.
+---
+diff --git a/Documentation/devicetree/bindings/clock/qcom,krait-cc.txt b/Documentation/devicetree/bindings/clock/qcom,krait-cc.txt
+--- a/Documentation/devicetree/bindings/clock/qcom,krait-cc.txt
++++ b/Documentation/devicetree/bindings/clock/qcom,krait-cc.txt
+@@ -6,6 +6,7 @@
+ 	Usage: required
+ 	Value type: <string>
+ 	Definition: must be one of:
++			"qcom,msm8960-krait-cc" for MSM8960, or
+ 			"qcom,krait-cc-v1"
+ 			"qcom,krait-cc-v2"
+ 
+@@ -22,7 +23,10 @@
+ - clock-names:
+ 	Usage: required
+ 	Value type: <stringlist>
+-	Definition: must be "hfpll0", "hfpll1", "acpu0_aux", "acpu1_aux", "qsb".
++	Definition: for MSM8960 "hfpll0", "hfpll1", "hfpll_l2",
++		    "acpu0_aux", "acpu1_aux", "acpu_l2_aux". The other
++		    variants use "hfpll0", "hfpll1", "acpu0_aux",
++		    "acpu1_aux", "qsb".
+ 
+ Example:
+ 
+diff --git a/drivers/clk/qcom/krait-cc.c b/drivers/clk/qcom/krait-cc.c
+--- a/drivers/clk/qcom/krait-cc.c
++++ b/drivers/clk/qcom/krait-cc.c
+@@ -28,6 +28,12 @@
+ static unsigned int sec_mux_map[] = {
+ 	2,
+ 	0,
++};
++
++/* On MSM8960 the ACC auxiliary input is secondary mux select 2. */
++static unsigned int msm8960_sec_mux_map[] = {
++	0,
++	2,
+ };
+ 
+ static unsigned int pri_mux_map[] = {
+@@ -57,8 +63,8 @@
+ 	 * clk framework itself would have changed the parent for the new rate.
+ 	 * Only otherwise, put back to the old parent.
+ 	 */
+-	} else if (event == POST_RATE_CHANGE) {
+-		if (!mux->reparent)
++	} else if (event == POST_RATE_CHANGE || event == ABORT_RATE_CHANGE) {
++		if (!mux->reparent || event == ABORT_RATE_CHANGE)
+ 			ret = krait_mux_clk_ops.set_parent(&mux->hw,
+ 							   mux->old_index);
+ 	}
+@@ -145,6 +151,7 @@
+ 		  unsigned int offset, bool unique_aux)
+ {
+ 	int cpu, ret;
++	bool msm8960 = of_device_is_compatible(dev->of_node, "qcom,msm8960-krait-cc");
+ 	struct krait_mux_clk *mux;
+ 	static struct clk_parent_data sec_mux_list[2] = {
+ 		{ .name = "qsb", .fw_name = "qsb" },
+@@ -170,6 +177,10 @@
+ 	mux->parent_map = sec_mux_map;
+ 	mux->hw.init = &init;
+ 	mux->safe_sel = 0;
++	if (msm8960) {
++		mux->parent_map = msm8960_sec_mux_map;
++		mux->safe_sel = 1;
++	}
+ 
+ 	/* Checking for qcom,krait-cc-v1 or qcom,krait-cc-v2 is not
+ 	 * enough to limit this to apq/ipq8064. Directly check machine
+@@ -215,6 +226,14 @@
+ 			clk_prepare_enable(mux->hw.clk);
+ 	else
+ 		clk_prepare_enable(mux->hw.clk);
++
++	if (msm8960) {
++		struct clk_hw *aux = clk_hw_get_parent_by_index(&mux->hw, 1);
++
++		ret = aux ? clk_set_parent(mux->hw.clk, aux->clk) : -EPROBE_DEFER;
++		if (ret)
++			clk = ERR_PTR(ret);
++	}
+ 
+ err_clk:
+ 	if (unique_aux)
+@@ -338,6 +357,7 @@
+ }
+ 
+ static const struct of_device_id krait_cc_match_table[] = {
++	{ .compatible = "qcom,msm8960-krait-cc", .data = (void *)1UL },
+ 	{ .compatible = "qcom,krait-cc-v1", (void *)1UL },
+ 	{ .compatible = "qcom,krait-cc-v2" },
+ 	{}
+@@ -352,6 +372,16 @@
+ 	struct clk_hw *mux, *l2_pri_mux;
+ 	struct clk *clk, **clks;
+ 	bool unique_aux = !!device_get_match_data(dev);
++
++	if (of_device_is_compatible(dev->of_node, "qcom,msm8960-krait-cc")) {
++		struct clk_bulk_data *parents;
++		int ret;
++
++		/* Wait for the GCC HFPLLs and the three assigned ACC inputs. */
++		ret = devm_clk_bulk_get_all(dev, &parents);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	/* Rate is 1 because 0 causes problems for __clk_mux_determine_rate */
+ 	clk = clk_register_fixed_rate(dev, "qsb", NULL, 0, 1);
+@@ -394,6 +424,10 @@
+ 		WARN(clk_prepare_enable(clks[cpu]),
+ 		     "Unable to turn on CPU%d clock", cpu);
+ 	}
++
++	/* Eos boots with configured HFPLLs and a live L2 clock. */
++	if (of_device_is_compatible(dev->of_node, "qcom,msm8960-krait-cc"))
++		return of_clk_add_provider(dev->of_node, krait_of_get, clks);
+ 
+ 	/*
+ 	 * Force reinit of HFPLLs and muxes to overwrite any potential
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -16,6 +16,8 @@
+  * platforms using "operating-points" (V1) property.
+  */
+ static const struct of_device_id allowlist[] __initconst = {
++	/* Eos ships a conservative OPP table without fuse dependencies. */
++	{ .compatible = "nokia,eos", },
+ 	{ .compatible = "allwinner,sun4i-a10", },
+ 	{ .compatible = "allwinner,sun5i-a10s", },
+ 	{ .compatible = "allwinner,sun5i-a13", },
+diff --git a/drivers/cpuidle/cpuidle-qcom-spm.c b/drivers/cpuidle/cpuidle-qcom-spm.c
+--- a/drivers/cpuidle/cpuidle-qcom-spm.c
++++ b/drivers/cpuidle/cpuidle-qcom-spm.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/slab.h>
+@@ -24,6 +25,11 @@
+ 
+ #include "dt_idle_states.h"
+ 
++static bool start_disabled;
++module_param(start_disabled, bool, 0444);
++MODULE_PARM_DESC(start_disabled,
++		 "Register standalone collapse states disabled until enabled through sysfs");
++
+ struct cpuidle_qcom_spm_data {
+ 	struct cpuidle_driver cpuidle_driver;
+ 	struct spm_driver_data *spm;
+@@ -89,7 +95,7 @@
+ 	struct platform_device *pdev = NULL;
+ 	struct device_node *cpu_node, *saw_node;
+ 	struct cpuidle_qcom_spm_data *data = NULL;
+-	int ret;
++	int state, ret;
+ 
+ 	cpu_node = of_cpu_device_node_get(cpu);
+ 	if (!cpu_node)
+@@ -120,6 +126,10 @@
+ 				  qcom_idle_state_match, 1);
+ 	if (ret <= 0)
+ 		return ret ? : -ENODEV;
++
++	if (start_disabled)
++		for (state = 1; state < data->cpuidle_driver.state_count; state++)
++			data->cpuidle_driver.states[state].flags |= CPUIDLE_FLAG_OFF;
+ 
+ 	return cpuidle_register(&data->cpuidle_driver, NULL);
+ }
+diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c b/drivers/gpu/drm/msm/adreno/a2xx_gpu.c
+--- a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a2xx_gpu.c
+@@ -105,6 +105,42 @@
+ 	return a2xx_idle(gpu);
+ }
+ 
++static int a2xx_pm_suspend(struct msm_gpu *gpu)
++{
++	struct a2xx_gpu *a2xx = to_a2xx_gpu(to_adreno_gpu(gpu));
++	int ret;
++
++	ret = msm_gpu_pm_suspend(gpu);
++	if (!ret) {
++		spin_lock(&a2xx->perf_lock);
++		a2xx->busy_counter_enabled = false;
++		spin_unlock(&a2xx->perf_lock);
++	}
++
++	return ret;
++}
++
++static u64 a2xx_gpu_busy(struct msm_gpu *gpu, unsigned long *sample_rate)
++{
++	struct a2xx_gpu *a2xx = to_a2xx_gpu(to_adreno_gpu(gpu));
++	u64 total;
++	u32 count;
++
++	*sample_rate = clk_get_rate(gpu->core_clk);
++
++	spin_lock(&a2xx->perf_lock);
++	if (a2xx->busy_counter_enabled) {
++		/* Unsigned subtraction handles the 32-bit counter wrapping. */
++		count = gpu_read(gpu, REG_A2XX_RBBM_PERFCOUNTER1_LO);
++		a2xx->busy_cycles += count - a2xx->busy_last;
++		a2xx->busy_last = count;
++	}
++	total = a2xx->busy_cycles;
++	spin_unlock(&a2xx->perf_lock);
++
++	return total;
++}
++
+ static int a2xx_hw_init(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+@@ -122,6 +158,10 @@
+ 
+ 	gpu_write(gpu, REG_A2XX_RBBM_PM_OVERRIDE1, 0xfffffffe);
+ 	gpu_write(gpu, REG_A2XX_RBBM_PM_OVERRIDE2, 0xffffffff);
++
++	spin_lock(&a2xx_gpu->perf_lock);
++	a2xx_gpu->busy_counter_enabled = false;
++	spin_unlock(&a2xx_gpu->perf_lock);
+ 
+ 	/* note: kgsl uses 0x00000001 after first reset on a22x */
+ 	gpu_write(gpu, REG_A2XX_RBBM_SOFT_RESET, 0xffffffff);
+@@ -187,6 +227,15 @@
+ 
+ 	/* note: gsl doesn't set this */
+ 	gpu_write(gpu, REG_A2XX_RBBM_DEBUG, 0x00080000);
++
++	/* RBBM event 1 counts GPU busy cycles. */
++	spin_lock(&a2xx_gpu->perf_lock);
++	gpu_write(gpu, REG_A2XX_CP_PERFMON_CNTL, PERF_STATE_RESET);
++	gpu_write(gpu, REG_A2XX_RBBM_PERFCOUNTER1_SELECT, 1);
++	gpu_write(gpu, REG_A2XX_CP_PERFMON_CNTL, PERF_STATE_ENABLE);
++	a2xx_gpu->busy_last = 0;
++	a2xx_gpu->busy_counter_enabled = true;
++	spin_unlock(&a2xx_gpu->perf_lock);
+ 
+ 	gpu_write(gpu, REG_A2XX_RBBM_INT_CNTL,
+ 		A2XX_RBBM_INT_CNTL_RDERR_INT_MASK);
+@@ -492,7 +541,8 @@
+ 		.get_param = adreno_get_param,
+ 		.set_param = adreno_set_param,
+ 		.hw_init = a2xx_hw_init,
+-		.pm_suspend = msm_gpu_pm_suspend,
++		.pm_suspend = a2xx_pm_suspend,
++		.gpu_busy = a2xx_gpu_busy,
+ 		.pm_resume = msm_gpu_pm_resume,
+ 		.recover = a2xx_recover,
+ 		.submit = a2xx_submit,
+@@ -534,6 +584,7 @@
+ 		goto fail;
+ 	}
+ 
++	spin_lock_init(&a2xx_gpu->perf_lock);
+ 	adreno_gpu = &a2xx_gpu->base;
+ 	gpu = &adreno_gpu->base;
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.h b/drivers/gpu/drm/msm/adreno/a2xx_gpu.h
+--- a/drivers/gpu/drm/msm/adreno/a2xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a2xx_gpu.h
+@@ -16,6 +16,10 @@
+ 	struct adreno_gpu base;
+ 	bool pm_enabled;
+ 	bool protection_disabled;
++	spinlock_t perf_lock;
++	u64 busy_cycles;
++	u32 busy_last;
++	bool busy_counter_enabled;
+ };
+ #define to_a2xx_gpu(x) container_of(x, struct a2xx_gpu, base)
+ 
+diff --git a/drivers/soc/qcom/spm.c b/drivers/soc/qcom/spm.c
+--- a/drivers/soc/qcom/spm.c
++++ b/drivers/soc/qcom/spm.c
+@@ -84,6 +84,7 @@
+ 	const struct spm_reg_data *reg_data;
+ 	struct device *dev;
+ 	unsigned int volt_sel;
++	int voltage_error;
+ 	int reg_cpu;
+ };
+ 
+@@ -253,6 +254,23 @@
+ 	.ramp_delay = 1250,
+ };
+ 
++/* MSM8960 v2 standalone collapse keeps the L2 powered. */
++static const struct spm_reg_data spm_reg_8960_cpu = {
++	.reg_offset = spm_reg_offset_v1_1,
++	.spm_cfg = 0x1F,
++	.pmic_dly = 0x03020004,
++	.pmic_data[0] = 0x0084009C,
++	.pmic_data[1] = 0x00A4001C,
++	.seq = { 0x03, 0x0F, 0x00, 0x24, 0x54, 0x10, 0x09, 0x03, 0x01,
++		0x10, 0x54, 0x30, 0x0C, 0x24, 0x30, 0x0F },
++	.start_index[PM_SLEEP_MODE_STBY] = 0,
++	.start_index[PM_SLEEP_MODE_SPC] = 2,
++	.set_vdd = smp_set_vdd_v1_1,
++	.range = &spm_v1_1_regulator_range,
++	.init_uV = 1300000,
++	.ramp_delay = 1250,
++};
++
+ static inline void spm_register_write(struct spm_driver_data *drv,
+ 					enum spm_reg reg, u32 val)
+ {
+@@ -302,14 +320,27 @@
+ 	spm_register_write_sync(drv, SPM_REG_SPM_CTL, ctl_val);
+ }
+ 
++static int spm_set_voltage(struct spm_driver_data *drv, unsigned int selector)
++{
++	unsigned int previous = drv->volt_sel;
++	int ret;
++
++	drv->volt_sel = selector;
++	drv->voltage_error = 0;
++
++	/* Always do the SAW register writes on the corresponding CPU. */
++	ret = smp_call_function_single(drv->reg_cpu, drv->reg_data->set_vdd,
++				       drv, true);
++	ret = ret ?: drv->voltage_error;
++	if (ret)
++		drv->volt_sel = previous;
++
++	return ret;
++}
++
+ static int spm_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
+ {
+-	struct spm_driver_data *drv = rdev_get_drvdata(rdev);
+-
+-	drv->volt_sel = selector;
+-
+-	/* Always do the SAW register writes on the corresponding CPU */
+-	return smp_call_function_single(drv->reg_cpu, drv->reg_data->set_vdd, drv, true);
++	return spm_set_voltage(rdev_get_drvdata(rdev), selector);
+ }
+ 
+ static int spm_get_voltage_sel(struct regulator_dev *rdev)
+@@ -362,9 +393,10 @@
+ 	spm_register_write(drv, SPM_REG_PMIC_DATA_1, data1);
+ 
+ 	if (read_poll_timeout_atomic(spm_register_read,
+-				     sts, sts == vlevel,
++				     sts, (sts & SPM_VCTL_VLVL) == vlevel,
+ 				     1, 200, false,
+ 				     drv, SPM_REG_STS1)) {
++		drv->voltage_error = -ETIMEDOUT;
+ 		dev_err_ratelimited(drv->dev, "timeout setting the voltage (%x %x)!\n", sts, vlevel);
+ 		goto enable_avs;
+ 	}
+@@ -451,8 +483,6 @@
+ 	 * Program initial voltage, otherwise registration will also try
+ 	 * setting the voltage, which might result in undervolting the CPU.
+ 	 */
+-	drv->volt_sel = DIV_ROUND_UP(drv->reg_data->init_uV - rdesc->min_uV,
+-				     rdesc->uV_step);
+ 	ret = linear_range_get_selector_high(drv->reg_data->range,
+ 					     drv->reg_data->init_uV,
+ 					     &drv->volt_sel,
+@@ -463,7 +493,9 @@
+ 	}
+ 
+ 	/* Always do the SAW register writes on the corresponding CPU */
+-	smp_call_function_single(drv->reg_cpu, drv->reg_data->set_vdd, drv, true);
++	ret = spm_set_voltage(drv, drv->volt_sel);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialize SAW voltage\n");
+ 
+ 	rdev = devm_regulator_register(dev, rdesc, &config);
+ 	if (IS_ERR(rdev)) {
+@@ -501,6 +533,8 @@
+ 	  .data = &spm_reg_8974_8084_cpu },
+ 	{ .compatible = "qcom,apq8064-saw2-v1.1-cpu",
+ 	  .data = &spm_reg_8064_cpu },
++	{ .compatible = "qcom,msm8960-saw2-cpu",
++	  .data = &spm_reg_8960_cpu },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, spm_match_table);

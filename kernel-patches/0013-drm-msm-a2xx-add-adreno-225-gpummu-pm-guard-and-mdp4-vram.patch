@@ -28,10 +28,10 @@ Upstream candidate (TOP PRIORITY): dri-devel / freedreno.
 Signed-off-by: once512 <352397908+once512@users.noreply.github.com>
 ---
 diff --git a/drivers/gpu/drm/msm/adreno/a2xx_catalog.c b/drivers/gpu/drm/msm/adreno/a2xx_catalog.c
-index 9ddb7b31f..203e40e49 100644
+index 9ddb7b31f..823a1a308 100644
 --- a/drivers/gpu/drm/msm/adreno/a2xx_catalog.c
 +++ b/drivers/gpu/drm/msm/adreno/a2xx_catalog.c
-@@ -42,10 +42,24 @@ static const struct adreno_info a2xx_gpus[] = {
+@@ -42,10 +42,25 @@ static const struct adreno_info a2xx_gpus[] = {
  		.gmem  = SZ_512K,
  		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
  		.init  = a2xx_gpu_init,
@@ -45,7 +45,8 @@ index 9ddb7b31f..203e40e49 100644
 +			[ADRENO_FW_PFP] = "a225_pfp.fw",
 +		},
 +		.gmem  = SZ_512K,
-+		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
++		/* Avoid repeated resets during short compositor gaps. */
++		.inactive_period = 300,
 +		.init  = a2xx_gpu_init,
  	}
  };
