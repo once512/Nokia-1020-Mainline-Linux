@@ -10,6 +10,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$ROOT_DIR/build-linux/mesa-build"
 PATCH_FILE="$ROOT_DIR/linux-port/patches/mesa-26.1.6-fd2-window-scissor.patch"
+PERF_PATCH_FILE="$ROOT_DIR/linux-port/patches/mesa-26.1.6-fd2-keep-perfcounters.patch"
 MESA_VER="26.1.6"
 TARBALL="$WORK_DIR/mesa_${MESA_VER}.orig.tar.xz"
 SRC_DIR="$WORK_DIR/mesa-${MESA_VER}"
@@ -27,6 +28,8 @@ tar -xf "$TARBALL" -C "$WORK_DIR"
 
 echo "==> Applying upstream fd2 window-scissor fix (34b78fb2)..."
 patch -d "$SRC_DIR" -p1 < "$PATCH_FILE"
+echo "==> Keeping the a2xx RBBM busy counter enabled for GPU devfreq..."
+patch -d "$SRC_DIR" -p1 < "$PERF_PATCH_FILE"
 
 cat > "$WORK_DIR/Dockerfile.mesa" <<'EOF'
 FROM localhost/lumia-debian-builder

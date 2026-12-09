@@ -1,0 +1,32 @@
+Subject: [PATCH] freedreno/a2xx: keep the RBBM busy counter running
+
+fd2_emit_restore() writes CP_PERFMON_CNTL at the start of every render
+pass.  Without FD_MESA_DEBUG=perfcntrs it writes 0 (PERF_STATE_RESET),
+which stops and clears the RBBM busy-cycle counter that the msm kernel
+driver enables in a2xx_hw_init() and samples for GPU devfreq.
+
+The governor then sees ~0% load, so on Nokia Lumia 1020 (Adreno 225) the
+GPU stays at 27 MHz and Bounce Tales runs at ~13 fps.  Measured on the
+phone with only this register value changed: 13 fps @ 27 MHz before,
+57 fps @ 266-320 MHz after.
+
+Always write PERF_STATE_ENABLE (1) so the counter keeps counting.
+Re-enabling a running counter does not reset it.
+
+--- a/src/gallium/drivers/freedreno/a2xx/fd2_emit.c
++++ b/src/gallium/drivers/freedreno/a2xx/fd2_emit.c
+@@ -418,9 +418,12 @@ fd2_emit_restore(struct fd_context *ctx, struct fd_ringbuffer *ring)
+       OUT_RING(ring, 0x0000003b);
+    }
+ 
+-   /* enable perfcntrs */
++   /* Keep perfcntrs enabled: the kernel samples the RBBM busy counter
++    * for GPU devfreq, and writing 0 here (PERF_STATE_RESET) would stop
++    * it, pinning the GPU at its lowest frequency.
++    */
+    OUT_PKT0(ring, REG_A2XX_CP_PERFMON_CNTL, 1);
+-   OUT_RING(ring, COND(FD_DBG(PERFC), 1));
++   OUT_RING(ring, 1);
+ 
+    /* note: perfcntrs don't work without the PM_OVERRIDE bit */
+    OUT_PKT0(ring, REG_A2XX_RBBM_PM_OVERRIDE1, 2);
