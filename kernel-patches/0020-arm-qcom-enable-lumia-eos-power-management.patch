@@ -174,7 +174,7 @@ diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c b/drivers/gpu/drm/msm/adreno/
 +	spin_lock(&a2xx->perf_lock);
 +	if (a2xx->busy_counter_enabled) {
 +		/* Unsigned subtraction handles the 32-bit counter wrapping. */
-+		count = gpu_read(gpu, REG_A2XX_RBBM_PERFCOUNTER1_LO);
++		count = gpu_read(gpu, REG_A2XX_RBBM_PERFCOUNTER0_LO);
 +		a2xx->busy_cycles += count - a2xx->busy_last;
 +		a2xx->busy_last = count;
 +	}
@@ -198,15 +198,20 @@ diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c b/drivers/gpu/drm/msm/adreno/
  
  	/* note: kgsl uses 0x00000001 after first reset on a22x */
  	gpu_write(gpu, REG_A2XX_RBBM_SOFT_RESET, 0xffffffff);
-@@ -187,6 +227,15 @@
+@@ -187,6 +227,20 @@
  
  	/* note: gsl doesn't set this */
  	gpu_write(gpu, REG_A2XX_RBBM_DEBUG, 0x00080000);
 +
-+	/* RBBM event 1 counts GPU busy cycles. */
++	/*
++	 * KGSL's RBBM counter 1 is the first counter (select 0x395,
++	 * low 0x397). Keep its clock running while the GPU is powered.
++	 */
++	gpu_rmw(gpu, REG_A2XX_RBBM_PM_OVERRIDE2, 0,
++		A2XX_RBBM_PM_OVERRIDE2_DEBUG_PERF_SCLK_PM_OVERRIDE);
 +	spin_lock(&a2xx_gpu->perf_lock);
 +	gpu_write(gpu, REG_A2XX_CP_PERFMON_CNTL, PERF_STATE_RESET);
-+	gpu_write(gpu, REG_A2XX_RBBM_PERFCOUNTER1_SELECT, 1);
++	gpu_write(gpu, REG_A2XX_RBBM_PERFCOUNTER0_SELECT, 1);
 +	gpu_write(gpu, REG_A2XX_CP_PERFMON_CNTL, PERF_STATE_ENABLE);
 +	a2xx_gpu->busy_last = 0;
 +	a2xx_gpu->busy_counter_enabled = true;
@@ -214,7 +219,7 @@ diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c b/drivers/gpu/drm/msm/adreno/
  
  	gpu_write(gpu, REG_A2XX_RBBM_INT_CNTL,
  		A2XX_RBBM_INT_CNTL_RDERR_INT_MASK);
-@@ -492,7 +541,8 @@
+@@ -492,7 +546,8 @@
  		.get_param = adreno_get_param,
  		.set_param = adreno_set_param,
  		.hw_init = a2xx_hw_init,
@@ -224,7 +229,7 @@ diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c b/drivers/gpu/drm/msm/adreno/
  		.pm_resume = msm_gpu_pm_resume,
  		.recover = a2xx_recover,
  		.submit = a2xx_submit,
-@@ -534,6 +584,7 @@
+@@ -534,6 +589,7 @@
  		goto fail;
  	}
  
