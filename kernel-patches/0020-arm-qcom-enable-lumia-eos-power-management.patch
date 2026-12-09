@@ -1,8 +1,8 @@
 Subject: [PATCH] ARM: qcom: enable CPU and GPU power management on Lumia 1020
 
 Use MSM8960's Krait HFPLLs and the PM8921 SAW-controlled CPU supplies.
-Use the conservative MSM8960 OPP voltages and standalone core collapse
-with the shared L2 retained. Route the Adreno 225 through the GMEM AXI
+Use the conservative MSM8960 OPP voltages. The Eos device tree disables
+standalone core collapse at boot. Route the Adreno 225 through the GMEM AXI
 clock used by MSM8960 non-Pro and supply its RBBM busy counter to the
 existing MSM devfreq and runtime PM code.
 
@@ -141,49 +141,6 @@ diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-p
  	{ .compatible = "allwinner,sun4i-a10", },
  	{ .compatible = "allwinner,sun5i-a10s", },
  	{ .compatible = "allwinner,sun5i-a13", },
-diff --git a/drivers/cpuidle/cpuidle-qcom-spm.c b/drivers/cpuidle/cpuidle-qcom-spm.c
---- a/drivers/cpuidle/cpuidle-qcom-spm.c
-+++ b/drivers/cpuidle/cpuidle-qcom-spm.c
-@@ -7,6 +7,7 @@
-  */
- 
- #include <linux/kernel.h>
-+#include <linux/moduleparam.h>
- #include <linux/init.h>
- #include <linux/io.h>
- #include <linux/slab.h>
-@@ -24,6 +25,11 @@
- 
- #include "dt_idle_states.h"
- 
-+static bool start_disabled;
-+module_param(start_disabled, bool, 0444);
-+MODULE_PARM_DESC(start_disabled,
-+		 "Register standalone collapse states disabled until enabled through sysfs");
-+
- struct cpuidle_qcom_spm_data {
- 	struct cpuidle_driver cpuidle_driver;
- 	struct spm_driver_data *spm;
-@@ -89,7 +95,7 @@
- 	struct platform_device *pdev = NULL;
- 	struct device_node *cpu_node, *saw_node;
- 	struct cpuidle_qcom_spm_data *data = NULL;
--	int ret;
-+	int state, ret;
- 
- 	cpu_node = of_cpu_device_node_get(cpu);
- 	if (!cpu_node)
-@@ -120,6 +126,10 @@
- 				  qcom_idle_state_match, 1);
- 	if (ret <= 0)
- 		return ret ? : -ENODEV;
-+
-+	if (start_disabled)
-+		for (state = 1; state < data->cpuidle_driver.state_count; state++)
-+			data->cpuidle_driver.states[state].flags |= CPUIDLE_FLAG_OFF;
- 
- 	return cpuidle_register(&data->cpuidle_driver, NULL);
- }
 diff --git a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c b/drivers/gpu/drm/msm/adreno/a2xx_gpu.c
 --- a/drivers/gpu/drm/msm/adreno/a2xx_gpu.c
 +++ b/drivers/gpu/drm/msm/adreno/a2xx_gpu.c

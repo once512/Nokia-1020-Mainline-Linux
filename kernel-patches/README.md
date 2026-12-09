@@ -2,7 +2,7 @@
 
 - **Base kernel**: Vanilla Linux `v6.12` (`adc218676`)
 - **Coverage**: **20 subsystem patches**
-- **Verification**: The baseline port was cold-boot tested on the Lumia 1020. Patch 0020 adds Krait CPUFreq, standalone SPM core collapse and A2xx GPU Devfreq.
+- **Verification**: The baseline port was cold-boot tested on the Lumia 1020. Patch 0020 adds Krait CPUFreq and A2xx GPU Devfreq. The Eos device tree disables standalone SPM core collapse.
 
 ## Quick Apply
 
@@ -52,15 +52,13 @@ make -C /path/to/linux-6.12 ARCH=arm CROSS_COMPILE=arm-none-eabi- -j$(nproc) zIm
 | 17 | [0017-slimbus-qcom-fix-rx-race-laddr-rebind-and-adsp-satellite.patch](./0017-slimbus-qcom-fix-rx-race-laddr-rebind-and-adsp-satellite.patch) | `linux-arm-msm` | Tier 2 | Fix SLIMbus RX ring concurrency race, codec-reset laddr rebind, ADSP satellite handshake & slot allocation |
 | 18 | [0018-asoc-qdsp6-remoteproc-add-msm8960-adsp-and-legacy-qdsp6-audio.patch](./0018-asoc-qdsp6-remoteproc-add-msm8960-adsp-and-legacy-qdsp6-audio.patch) | `linux-sound`, `linux-remoteproc` | Tier 2 (RFC) | MSM8960 QDSP6 ADSP loader (`qcom_msm8960_adsp.c`) + legacy QDSP6 v1 APR/AFE/ADM/ASM audio opcodes |
 | 19 | [0019-arm-dts-qcom-add-nokia-lumia-1020-eos-board.patch](./0019-arm-dts-qcom-add-nokia-lumia-1020-eos-board.patch) | `linux-arm-msm`, `devicetree` | Tier 2 | Complete Nokia Lumia 1020 (`RM-875` / `eos`) device tree + `mmcc` label in `qcom-msm8960.dtsi` |
-| 20 | [0020-arm-qcom-enable-lumia-eos-power-management.patch](./0020-arm-qcom-enable-lumia-eos-power-management.patch) | `linux-arm-msm`, `linux-pm`, `freedreno` | Board integration | Krait CPUFreq and SAW2/SPM core idle, Adreno 225 busy counter and runtime autosuspend |
+| 20 | [0020-arm-qcom-enable-lumia-eos-power-management.patch](./0020-arm-qcom-enable-lumia-eos-power-management.patch) | `linux-arm-msm`, `linux-pm`, `freedreno` | Board integration | Krait CPUFreq and SAW2 voltage control, Adreno 225 busy counter and runtime autosuspend |
 
 On Eos, CPUFreq, GPU Devfreq and GPU runtime autosuspend are enabled at
-boot. The two standalone core collapse states are registered disabled
-with `cpuidle_qcom_spm.start_disabled=1`. Per-core and dual-core collapse
-worked in a running system, but automatic entry during boot caused a
-loss of the USB management channel. Enable a core's `cpu-spc` state
-through its `/sys/devices/system/cpu/cpuN/cpuidle/state*/disable` file
-for controlled testing after boot.
+boot. Both Krait cores use the ARM WFI idle path. The Eos device tree
+marks the shared `cpu-spc` idle state disabled. With automatic core
+collapse enabled, the desktop froze and USB stopped responding during
+startup. The exact failing instruction was not captured.
 
 
 ---

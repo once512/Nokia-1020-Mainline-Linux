@@ -170,8 +170,7 @@
 		#size-cells = <1>;
 		ranges;
 
-		/* Keep SPC available for opt-in until early USB boot is reliable. */
-		bootargs = "console=tty0 fbcon=font:TER16x32 consoleblank=0 cma=160M clk_ignore_unused pd_ignore_unused loglevel=8 ignore_loglevel panic=30 cpuidle_qcom_spm.start_disabled=1";
+		bootargs = "console=tty0 fbcon=font:TER16x32 consoleblank=0 cma=160M clk_ignore_unused pd_ignore_unused loglevel=8 ignore_loglevel panic=30";
 		stdout-path = "serial0:115200n8";
 
 		/* Patched in-place by lumia_boot.efi */
@@ -534,6 +533,8 @@
 	idle-states {
 		cpu_spc: cpu-spc {
 			compatible = "qcom,idle-state-spc", "arm,idle-state";
+			/* Automatic core collapse can hang Eos during desktop startup. */
+			status = "disabled";
 			local-timer-stop;
 			entry-latency-us = <400>;
 			exit-latency-us = <900>;
