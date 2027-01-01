@@ -1,0 +1,56 @@
+From: LuuHu <hulizhi12345@gmail.com>
+Subject: [PATCH 21/21] wifi: wcn36xx: Fix 2.4 GHz scan band detection on WCN3660 fw 0.1.1.0
+
+On Nokia Lumia 1020 (MSM8960 + WCN3660 firmware 0.1.1.0), hardware scan
+descriptors for 2.4 GHz frames do not set bd->rf_band to 1. Because
+wcn36xx_rx_skb() treats any bd->rf_band != 1 as 5 GHz and indexes into
+ab_rx_ch_map[], 2.4 GHz APs (e.g. ch 1 / 2412 MHz) are misreported as
+5 GHz channels (e.g. ch 36 / 5180 MHz), causing authentication timeouts.
+
+For RF_IRIS_WCN3660, fall back to detecting 2.4 GHz frames via 802.11b
+DSSS rate IDs (rate_id < 8, strictly 2.4 GHz only) and the DS Parameter
+Set IE (tag 3, channel 1..14) in Beacon/Probe Response frames.
+
+Verified live on Nokia Lumia 1020 (RM-875/RM-877): 2.4 GHz APs now report
+accurate frequencies (2412/2437 MHz) alongside 5 GHz APs (5220 MHz), and
+2.4 GHz WPA2-PSK association + DHCP + HTTP succeed cleanly.
+
+Signed-off-by: LuuHu <hulizhi12345@gmail.com>
+--- a/drivers/net/wireless/ath/wcn36xx/txrx.c
++++ b/drivers/net/wireless/ath/wcn36xx/txrx.c
+@@ -364,10 +364,34 @@
+ 	if (bd->scan_learn) {
+ 		/* If packet originate from hardware scanning, extract the
+ 		 * band/channel from bd descriptor.
++		 * Note: On WCN3660 fw 0.1.1.0, bd->rf_band can be 0 for 2.4 GHz frames.
++		 * 11b DSSS rates (rate_id < 8) are strictly 2.4 GHz only.
+ 		 */
+ 		u8 hwch = (bd->reserved0 << 4) + bd->rx_ch;
++		bool is_2ghz = (bd->rf_band == 1);
+ 
+-		if (bd->rf_band != 1 && hwch <= sizeof(ab_rx_ch_map) && hwch >= 1) {
++		if (!is_2ghz && wcn->rf_id == RF_IRIS_WCN3660) {
++			/* 11b rates (rate_id < 8) only exist on 2.4 GHz */
++			if (bd->rate_id < 8)
++				is_2ghz = true;
++			/* Also check DS Parameter Set IE (tag 3, len 1) in Beacon/ProbeResp */
++			else if ((ieee80211_is_beacon(hdr->frame_control) ||
++				  ieee80211_is_probe_resp(hdr->frame_control)) &&
++				 skb->len > 36) {
++				const u8 *ie = skb->data + 36;
++				const u8 *end = skb->data + skb->len;
++				while (ie + 2 <= end && ie + 2 + ie[1] <= end) {
++					if (ie[0] == 3 && ie[1] == 1 && ie[2] >= 1 && ie[2] <= 14) {
++						is_2ghz = true;
++						hwch = ie[2];
++						break;
++					}
++					ie += 2 + ie[1];
++				}
++			}
++		}
++
++		if (!is_2ghz && hwch <= sizeof(ab_rx_ch_map) && hwch >= 1) {
+ 			status.band = NL80211_BAND_5GHZ;
+ 			status.freq = ieee80211_channel_to_frequency(ab_rx_ch_map[hwch - 1],
+ 								     status.band);
