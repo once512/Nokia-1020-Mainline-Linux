@@ -38,6 +38,7 @@ struct nokia_tanya {
 	struct gpio_desc *reset_gpio;
 	u8 panel_rev;
 	bool prepared;
+	int last_ctrl;
 };
 
 static inline struct nokia_tanya *to_nokia_tanya(struct drm_panel *panel)
@@ -53,9 +54,12 @@ static int nokia_tanya_set_brightness_hw(struct nokia_tanya *ctx, u8 brightness)
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
-	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, &ctrl, 1);
-	if (ret < 0)
-		return ret;
+	if (ctx->last_ctrl != ctrl) {
+		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, &ctrl, 1);
+		if (ret < 0)
+			return ret;
+		ctx->last_ctrl = ctrl;
+	}
 
 	/*
 	 * Samsung Tanya (0xC2) quirk from oempanel.sys SUB_0x004114f4 (0x41195c..0x411a12):
@@ -244,6 +248,7 @@ static int nokia_tanya_unprepare(struct drm_panel *panel)
 		return 0;
 
 	ctx->prepared = false;
+	ctx->last_ctrl = -1;
 
 	nokia_tanya_off(ctx);
 
@@ -342,6 +347,7 @@ static int nokia_tanya_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get reset-gpios\n");
 
 	ctx->dsi = dsi;
+	ctx->last_ctrl = -1;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	/*

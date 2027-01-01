@@ -1,0 +1,202 @@
+From: <Your Name> <<your-email@example.com>>
+Subject: [PATCH] drm/msm: Serialize MDP4 CMD mode kicks with DSI CMD DMA and skip redundant WRCTRLD
+
+On MSM8960 (DSI V2) running in MIPI DSI Command Mode (e.g. Samsung Tanya
+AMOLED on Nokia Lumia 1020), updating backlight brightness while Wayland/Sway
+is actively refreshing frames causes visible frame tearing/shifting and
+occasional MDP4 vblank timeouts:
+
+1. In msm_dsi_host_xfer_prepare(), upstream left a TODO to ensure dsi_cmd_mdp
+   is idle on pre-DSI6G controllers that lack BLOCK_DMA_WITHIN_FRAME. Without
+   waiting before link_clk_set_rate(), dsi_set_tx_power_mode(), and
+   REG_DSI_CTRL updates, DCS brightness writes (0x51) collide with in-flight
+   MDP4 0x2C/0x3C pixel streams and shift the panel GRAM write pointer.
+2. In panel-nokia-eos-tanya.c, nokia_tanya_set_brightness_hw() unconditionally
+   re-sent MIPI_DCS_WRITE_CONTROL_DISPLAY (0x53) on every brightness change
+   even when the control byte (0x20) did not change.
+
+Fix both by:
+- Serializing mdp4_crtc_kick_cmd_mode() and dsi_host_transfer() with a shared
+  mutex (msm_dsi_cmd_mdp_lock) plus an in-flight flag (msm_mdp4_cmd_inflight)
+  cleared on MDP4 vblank/flush completion.
+- Polling until both msm_mdp4_cmd_inflight and REG_DSI_STATUS0 busy bits
+  (CMD_MODE_MDP_BUSY | CMD_MODE_DMA_BUSY | CMD_MODE_ENGINE_BUSY | DSI_BUSY)
+  are clear at the start of msm_dsi_host_xfer_prepare() (and before DMA TX).
+- Caching ctx->last_ctrl in panel-nokia-eos-tanya.c to skip redundant 0x53
+  writes during non-zero brightness updates.
+
+Tested on Nokia Lumia 1020 (RM-875 / HWID 3303) running Debian 13 + Sway
+GLES2: zero vblank timeouts and zero frame tearing/flashing when adjusting
+brightness under active 60 Hz UI updates.
+---
+--- a/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp4/mdp4_crtc.c
+@@ -503,6 +503,8 @@
+ 	.atomic_disable = mdp4_crtc_atomic_disable,
+ };
+ 
++extern atomic_t msm_mdp4_cmd_inflight;
++
+ static void mdp4_crtc_vblank_irq(struct mdp_irq *irq, uint32_t irqstatus)
+ {
+ 	struct mdp4_crtc *mdp4_crtc = container_of(irq, struct mdp4_crtc, vblank);
+@@ -514,6 +516,9 @@
+ 
+ 	pending = atomic_xchg(&mdp4_crtc->pending, 0);
+ 
++	if (mdp4_crtc->cmd_mode)
++		atomic_set(&msm_mdp4_cmd_inflight, 0);
++
+ 	if (pending & PENDING_FLIP) {
+ 		complete_flip(crtc, NULL);
+ 	}
+@@ -564,6 +569,8 @@
+ 			complete_flip(crtc, NULL);
+ 	}
+ 
++	if (mdp4_crtc->cmd_mode)
++		atomic_set(&msm_mdp4_cmd_inflight, 0);
+ 	mdp4_crtc->flushed_mask = 0;
+ 
+ 	drm_crtc_vblank_put(crtc);
+@@ -642,11 +649,15 @@
+ 	return to_mdp4_crtc(crtc)->cmd_mode;
+ }
+ 
++extern struct mutex msm_dsi_cmd_mdp_lock;
++
+ void mdp4_crtc_kick_cmd_mode(struct drm_crtc *crtc)
+ {
+ 	struct mdp4_crtc *mdp4_crtc = to_mdp4_crtc(crtc);
+ 	struct mdp4_kms *mdp4_kms = get_kms(crtc);
+ 
++	mutex_lock(&msm_dsi_cmd_mdp_lock);
++	atomic_set(&msm_mdp4_cmd_inflight, 1);
+ 	crtc_flush(crtc);
+ 	wmb();
+ 	if (mdp4_crtc->ovlp == 0)
+@@ -656,6 +667,7 @@
+ 	else
+ 		mdp4_write(mdp4_kms, REG_MDP4_DMA_P_KICK, 1);
+ 	wmb();
++	mutex_unlock(&msm_dsi_cmd_mdp_lock);
+ }
+ 
+ void mdp4_crtc_wait_for_commit_done(struct drm_crtc *crtc)
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1129,6 +1129,39 @@
+ 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
+ }
+ 
++DEFINE_MUTEX(msm_dsi_cmd_mdp_lock);
++atomic_t msm_mdp4_cmd_inflight = ATOMIC_INIT(0);
++
++static void dsi_wait4cmd_mdp_busy(struct msm_dsi_host *msm_host)
++{
++	unsigned long timeout;
++	bool waited = false;
++	u32 status;
++
++	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
++		return;
++
++	if (!msm_host->power_on || !msm_host->enabled)
++		return;
++
++	timeout = jiffies + msecs_to_jiffies(35);
++	for (;;) {
++		status = dsi_read(msm_host, REG_DSI_STATUS0);
++		if (!atomic_read(&msm_mdp4_cmd_inflight) &&
++		    !(status & (DSI_STATUS0_CMD_MODE_MDP_BUSY |
++				DSI_STATUS0_CMD_MODE_DMA_BUSY |
++				DSI_STATUS0_CMD_MODE_ENGINE_BUSY |
++				DSI_STATUS0_DSI_BUSY)))
++			break;
++		if (time_after(jiffies, timeout))
++			break;
++		waited = true;
++		usleep_range(100, 250);
++	}
++	if (waited)
++		usleep_range(2000, 3000);
++}
++
+ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
+ {
+ 	u32 data;
+@@ -1367,6 +1400,7 @@
+ 	reinit_completion(&msm_host->dma_comp);
+ 
+ 	dsi_wait4video_eng_busy(msm_host);
++	dsi_wait4cmd_mdp_busy(msm_host);
+ 
+ 	triggered = msm_dsi_manager_cmd_xfer_trigger(
+ 						msm_host->id, dma_base, len);
+@@ -1666,7 +1700,9 @@
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&msm_host->cmd_mutex);
++	mutex_lock(&msm_dsi_cmd_mdp_lock);
+ 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
++	mutex_unlock(&msm_dsi_cmd_mdp_lock);
+ 	mutex_unlock(&msm_host->cmd_mutex);
+ 
+ 	return ret;
+@@ -2047,11 +2083,10 @@
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+ 
+-	/* TODO: make sure dsi_cmd_mdp is idle.
+-	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
+-	 * to ask H/W to wait until cmd mdp is idle. S/W wait is not needed.
+-	 * How to handle the old versions? Wait for mdp cmd done?
++	/* Wait for any in-flight MDP4 command-mode frame to finish before
++	 * touching link clocks, TX power mode, or REG_DSI_CTRL.
+ 	 */
++	dsi_wait4cmd_mdp_busy(msm_host);
+ 
+ 	/*
+ 	 * mdss interrupt is generated in mdp core clock domain
+--- a/drivers/gpu/drm/panel/panel-nokia-eos-tanya.c
++++ b/drivers/gpu/drm/panel/panel-nokia-eos-tanya.c
+@@ -38,6 +38,7 @@
+ 	struct gpio_desc *reset_gpio;
+ 	u8 panel_rev;
+ 	bool prepared;
++	int last_ctrl;
+ };
+ 
+ static inline struct nokia_tanya *to_nokia_tanya(struct drm_panel *panel)
+@@ -53,9 +54,12 @@
+ 
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+-	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, &ctrl, 1);
+-	if (ret < 0)
+-		return ret;
++	if (ctx->last_ctrl != ctrl) {
++		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, &ctrl, 1);
++		if (ret < 0)
++			return ret;
++		ctx->last_ctrl = ctrl;
++	}
+ 
+ 	/*
+ 	 * Samsung Tanya (0xC2) quirk from oempanel.sys SUB_0x004114f4 (0x41195c..0x411a12):
+@@ -244,6 +248,7 @@
+ 		return 0;
+ 
+ 	ctx->prepared = false;
++	ctx->last_ctrl = -1;
+ 
+ 	nokia_tanya_off(ctx);
+ 
+@@ -342,6 +347,7 @@
+ 				     "Failed to get reset-gpios\n");
+ 
+ 	ctx->dsi = dsi;
++	ctx->last_ctrl = -1;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 
+ 	/*
